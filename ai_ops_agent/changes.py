@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 
 from .output import Spool
@@ -29,6 +30,14 @@ UNIT = r'^[A-Za-z0-9@._:-]{1,128}$'
 ABS_PATH = r'^/[^\x00\n\r]{0,1023}$'
 
 
+MAX_EDITS = 20
+MAX_EDIT_BYTES = 256 * 1024
+MAX_PATCH_BYTES = 8 * 1024 * 1024
+# Where the content a patch replaced is kept, so a bad write has a way back.
+BACKUP_ROOT = os.environ.get('AI_OPS_BACKUP_DIR', '/var/lib/ai-ops-agent/backups/files')
+SHA256 = r'^[0-9a-f]{64}$'
+
+
 class Rejected(Exception):
     def __init__(self, code):
         super().__init__(code)
@@ -36,7 +45,6 @@ class Rejected(Exception):
 
 
 def _match(pattern, value, field):
-    import re
     if not isinstance(value, str) or '\x00' in value or not re.match(pattern, value):
         raise Rejected('ACTION_PARAM_INVALID:' + field)
     return value
@@ -70,6 +78,32 @@ def _text(value, field):
     return value
 
 
+def _sha256(value, field):
+    if not isinstance(value, str) or not re.match(SHA256, value):
+        raise Rejected('ACTION_PARAM_INVALID:' + field)
+    return value
+
+
+def _edits(value, field):
+    """Shape only; context existence and uniqueness are decided on the file."""
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_EDITS:
+        raise Rejected('ACTION_PARAM_INVALID:' + field)
+    clean = []
+    for index, item in enumerate(value):
+        label = '%s[%d]' % (field, index)
+        if not isinstance(item, dict) or set(item) != {'old_text', 'new_text'}:
+            raise Rejected('ACTION_PARAM_INVALID:' + label)
+        old, new = item['old_text'], item['new_text']
+        if not isinstance(old, str) or not isinstance(new, str):
+            raise Rejected('ACTION_PARAM_INVALID:' + label)
+        if not old or '\x00' in old or '\x00' in new:
+            raise Rejected('ACTION_PARAM_INVALID:' + label)
+        if len(old.encode()) > MAX_EDIT_BYTES or len(new.encode()) > MAX_EDIT_BYTES:
+            raise Rejected('ACTION_PARAM_INVALID:' + label)
+        clean.append({'old_text': old, 'new_text': new})
+    return clean
+
+
 BUILDERS = {
     'service.restart': ('/usr/bin/systemctl', lambda p: ['restart', _match(UNIT, p['unit'], 'unit')]),
     'service.reload': ('/usr/bin/systemctl', lambda p: ['reload', _match(UNIT, p['unit'], 'unit')]),
@@ -77,6 +111,7 @@ BUILDERS = {
     'service.stop': ('/usr/bin/systemctl', lambda p: ['stop', _match(UNIT, p['unit'], 'unit')]),
     'file.write': ('__builtin_write__', lambda p: [_path(p['path'], 'path')]),
     'file.append': ('__builtin_append__', lambda p: [_path(p['path'], 'path')]),
+    'file.patch': ('__builtin_patch__', lambda p: [_path(p['path'], 'path')]),
     'log.rotate': ('/usr/bin/truncate', lambda p: ['-s', '0', _path(p['path'], 'path')]),
     'disk.clean_temp': ('/usr/bin/find', lambda p: [_path(p['path'], 'path'), '-maxdepth', '1', '-type', 'f',
                                                    '-mtime', '+' + str(_int(p['days'], 'days')), '-delete']),
@@ -90,7 +125,7 @@ BUILDERS = {
 # Actions that must never be auto-approved. The control plane enforces this in
 # decide(); repeating it here means a compromised control plane cannot slip one
 # through by simply marking it auto_approvable.
-NEVER_AUTO = frozenset({'shell.run', 'file.write', 'file.append',
+NEVER_AUTO = frozenset({'shell.run', 'file.write', 'file.append', 'file.patch',
                         'service.start', 'service.stop'})
 
 
@@ -123,6 +158,11 @@ def validate(task):
         # Re-derive independently instead of trusting the wire.
         if step.get('program') != program or step.get('args') != argv:
             raise Rejected('ACTION_EXPANSION_MISMATCH:' + action)
+        if action == 'file.patch':
+            # The argv only names the path; the rest of the instruction lives in
+            # params, so it is checked here rather than trusting the builder.
+            _sha256(params.get('base_sha256'), 'base_sha256')
+            _edits(params.get('edits'), 'edits')
         if not os.path.isabs(program) and not program.startswith('__builtin'):
             raise Rejected('ACTION_PROGRAM_NOT_ABSOLUTE')
     # The approval must cover exactly this payload.
@@ -221,6 +261,8 @@ def _run_step(step, env, identity, timeout, output_dir, cancel_event):
         return _write(params['path'], params['content'])
     if action == 'file.append':
         return _append(params['path'], params['line'])
+    if action == 'file.patch':
+        return _patch(params['path'], params['base_sha256'], params['edits'])
     proc = subprocess.run([step['program']] + step['args'], cwd='/', env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=timeout, start_new_session=True, **identity)
@@ -255,6 +297,106 @@ def _atomic_write(path, content, mode='w'):
 
 def _write(path, content):
     return _atomic_write(path, content, 'w')
+
+
+def _read_target(path):
+    """Read the file a patch is written against, refusing what we cannot judge.
+
+    A symlink makes "this file" ambiguous: what gets replaced is the target of
+    the link, which the approver never saw. Binary content cannot be reviewed
+    as lines. Both are refused rather than guessed at.
+    """
+    if os.path.islink(path):
+        raise Rejected('PATCH_SYMLINK')
+    if not os.path.exists(path):
+        raise Rejected('PATCH_TARGET_MISSING')
+    if not os.path.isfile(path):
+        raise Rejected('PATCH_TARGET_NOT_FILE')
+    with open(path, 'rb') as handle:
+        data = handle.read(MAX_PATCH_BYTES + 1)
+    if len(data) > MAX_PATCH_BYTES:
+        raise Rejected('PATCH_TARGET_TOO_LARGE')
+    if b'\x00' in data:
+        raise Rejected('PATCH_BINARY_FILE')
+    return data
+
+
+def _backup_original(path, data):
+    """Keep what a patch replaces, so a bad write is recoverable.
+
+    Named by time and content hash: two patches of the same file never collide,
+    and the hash says which content this copy is.
+    """
+    import time as _time
+    os.makedirs(BACKUP_ROOT, mode=0o700, exist_ok=True)
+    stamp = _time.strftime('%Y%m%dT%H%M%SZ', _time.gmtime())
+    name = '%s-%s-%s' % (stamp, hashlib.sha256(data).hexdigest()[:12],
+                         os.path.basename(path) or 'file')
+    target = os.path.join(BACKUP_ROOT, name)
+    with open(target, 'wb') as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(target, 0o600)
+    return target
+
+
+def _atomic_write_bytes(path, payload):
+    """Same guarantee as _atomic_write, for content that must stay byte-exact.
+
+    Text mode would translate newlines on write; a config file with CRLF would
+    come back as LF and the diff would be a lie about what changed.
+    """
+    directory = os.path.dirname(path) or '/'
+    temporary = os.path.join(directory, '.aiops-%d-%d.tmp' % (os.getpid(), len(payload)))
+    with open(temporary, 'wb') as handle:
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+    try:
+        os.chmod(temporary, os.stat(path).st_mode & 0o7777)
+    except FileNotFoundError:
+        os.chmod(temporary, 0o644)
+    os.replace(temporary, path)
+
+
+def _patch(path, base_sha256, edits):
+    """Replace named snippets, only on the content the approval was made for.
+
+    Order matters and is deliberate:
+      1. the file must still hash to what the human approved against, otherwise
+         somebody else's change would be silently overwritten;
+      2. every context must occur exactly once, otherwise "replace this" would
+         land in a place the approver did not see;
+      3. the original is copied aside before the atomic replace.
+    """
+    data = _read_target(path)
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != base_sha256:
+        raise Rejected('PATCH_BASE_MISMATCH')
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Rejected('PATCH_NOT_UTF8')
+    result = text
+    for index, edit in enumerate(edits, 1):
+        old, new = edit['old_text'], edit['new_text']
+        count = result.count(old)
+        if count == 0:
+            raise Rejected('PATCH_CONTEXT_NOT_FOUND:%d' % index)
+        if count > 1:
+            raise Rejected('PATCH_CONTEXT_AMBIGUOUS:%d' % index)
+        result = result.replace(old, new, 1)
+    if result == text:
+        raise Rejected('PATCH_NO_CHANGE')
+    payload = result.encode('utf-8')
+    backup = _backup_original(path, data)
+    _atomic_write_bytes(path, payload)
+    result_sha256 = hashlib.sha256(payload).hexdigest()
+    return {'status': 'succeeded', 'exit_code': 0,
+            'output': 'patched %s: %d edit(s), %d -> %d bytes; base %s; result %s; backup %s'
+                      % (path, len(edits), len(data), len(payload),
+                         base_sha256[:12], result_sha256[:12], backup)}
 
 
 def _append(path, line):

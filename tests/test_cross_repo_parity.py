@@ -72,3 +72,55 @@ def test_agent_program_matches_the_control_plane_selection(tool, params):
     cp = _load_control_plane()
     control_program, _argv = cp.build(tool, params)
     assert readonly.WHITELIST[tool] == control_program
+
+
+# --- change action table ----------------------------------------------------
+# Same argument as above, for the write path: the two tables are hand-kept, so
+# a one-sided edit silently produces ACTION_EXPANSION_MISMATCH on a real host.
+# That is a safe failure, but it is a failure at 3am, not at review time.
+
+CONTROL_PLANE_ACTIONS = Path(__file__).resolve().parents[2] / 'ai-ops' / 'ai_ops' / 'actions.py'
+
+
+def _load_control_plane_actions():
+    if not CONTROL_PLANE_ACTIONS.exists():
+        pytest.skip('control-plane source not present next to this repo')
+    spec = importlib.util.spec_from_file_location('_cp_actions', CONTROL_PLANE_ACTIONS)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CHANGE_CASES = [
+    ('service.restart', {'unit': 'nginx'}),
+    ('service.reload', {'unit': 'nginx'}),
+    ('service.start', {'unit': 'nginx'}),
+    ('service.stop', {'unit': 'nginx'}),
+    ('file.write', {'path': '/tmp/x.conf', 'content': 'body'}),
+    ('file.append', {'path': '/tmp/x.conf', 'line': 'one line'}),
+    ('file.patch', {'path': '/tmp/x.conf', 'base_sha256': 'a' * 64,
+                    'edits': [{'old_text': 'a', 'new_text': 'b'}]}),
+    ('log.rotate', {'path': '/var/log/app.log'}),
+    ('disk.clean_temp', {'path': '/tmp', 'days': 7}),
+    ('k8s.rollout_restart', {'kind': 'deployment', 'name': 'web', 'namespace': 'prod'}),
+    ('shell.run', {'command': 'uptime'}),
+]
+
+
+def test_change_action_tables_name_the_same_actions():
+    from ai_ops_agent import changes
+    cp = _load_control_plane_actions()
+    assert set(cp.ACTIONS) == set(changes.BUILDERS), (
+        'action tables disagree: control plane %r, Agent %r'
+        % (sorted(cp.ACTIONS), sorted(changes.BUILDERS)))
+
+
+@pytest.mark.parametrize('action,params', CHANGE_CASES)
+def test_both_sides_derive_the_same_change_argv(action, params):
+    from ai_ops_agent import changes
+    cp = _load_control_plane_actions()
+    step = cp.expand(action, params)
+    program, build = changes.BUILDERS[action]
+    assert program == step['program'], '%s: program differs' % action
+    assert build(params) == step['args'], (
+        '%s(%r): control plane %r, Agent %r' % (action, params, step['args'], build(params)))

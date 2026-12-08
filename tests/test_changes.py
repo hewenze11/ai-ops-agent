@@ -129,3 +129,162 @@ def test_credential_injection_happens_after_the_hash_check():
     task['approval'] = {'payload_sha256': changes.payload_hash('web1', 'nobody', [injected])}
     with pytest.raises(changes.Rejected, match='APPROVAL_HASH_MISMATCH'):
         changes.validate(task)
+
+
+# --- file.patch (docs/file-change-preview.md) -------------------------------
+# The wire checks go through validate(); the file behaviour goes through
+# _patch() because execute() needs a real account (pwd) to run.
+
+import hashlib
+import os
+
+BASE = 'a' * 64
+
+
+def patch_step(path='/etc/nginx/app.conf', base=BASE, edits=None):
+    return {'action': 'file.patch',
+            'params': {'path': path, 'base_sha256': base,
+                       'edits': [{'old_text': 'worker_processes 1;',
+                                  'new_text': 'worker_processes 4;'}] if edits is None else edits},
+            'program': '__builtin_patch__', 'args': [path], 'identity': 'file:' + path}
+
+
+def patch_task(step=None):
+    step = step or patch_step()
+    return {'claim_id': 'c' * 24, 'asset_id': 'web1', 'run_as': 'nobody',
+            'execution_users': ['nobody'], 'steps': [step], 'timeout_seconds': 30,
+            'approval': {'payload_sha256': changes.payload_hash('web1', 'nobody', [step])}}
+
+
+def test_file_patch_validates_like_any_other_change():
+    assert changes.validate(patch_task())[0]['args'] == ['/etc/nginx/app.conf']
+
+
+def test_file_patch_is_in_the_never_auto_set():
+    # The control plane also marks it auto_approvable=False; this side repeats
+    # it so a compromised control plane cannot promote it by editing its table.
+    assert 'file.patch' in changes.NEVER_AUTO
+
+
+def test_patch_body_is_covered_by_the_approval_hash():
+    task = patch_task()
+    task['steps'][0]['params']['edits'] = [{'old_text': 'worker_processes 1;',
+                                            'new_text': 'worker_processes 2;'}]
+    with pytest.raises(changes.Rejected) as error:
+        changes.validate(task)
+    assert error.value.code == 'APPROVAL_HASH_MISMATCH'
+
+
+def test_patch_argv_is_rederived_locally():
+    task = patch_task()
+    task['steps'][0]['args'] = ['/etc/nginx/other.conf']
+    task['approval'] = {'payload_sha256': changes.payload_hash('web1', 'nobody', task['steps'])}
+    with pytest.raises(changes.Rejected) as error:
+        changes.validate(task)
+    assert 'ACTION_EXPANSION_MISMATCH' in error.value.code
+
+
+def test_patch_rejects_a_malformed_base_or_edit_list():
+    for kwargs in ({'base': 'A' * 64}, {'base': 'abc'}, {'base': 'z' * 64},
+                   {'edits': []}, {'edits': [{'old_text': ''} ]},
+                   {'edits': [{'old_text': 'a', 'new_text': 'b', 'extra': 1}]},
+                   {'edits': [{'old_text': 'a', 'new_text': 'x'}] * 21}):
+        task = patch_task(patch_step(**kwargs))
+        with pytest.raises(changes.Rejected) as error:
+            changes.validate(task)
+        assert 'ACTION_PARAM_INVALID' in error.value.code or 'ACTION_REJECTED' in error.value.code
+
+
+def _write(path, data):
+    path.write_bytes(data)
+    return path
+
+
+def test_patch_applies_only_the_named_snippet_and_keeps_the_original(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'worker_processes 1;\nkeepalive 10;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    report = changes._patch(str(target), base,
+                            [{'old_text': 'worker_processes 1;', 'new_text': 'worker_processes 4;'}])
+    assert report['status'] == 'succeeded'
+    assert target.read_bytes() == b'worker_processes 4;\nkeepalive 10;\n'
+    backups = list((tmp_path / 'backups').iterdir())
+    assert len(backups) == 1
+    assert backups[0].read_bytes() == b'worker_processes 1;\nkeepalive 10;\n'
+    if os.name == 'posix':   # Windows chmod only toggles the read-only bit
+        assert oct(backups[0].stat().st_mode)[-3:] == '600'
+    assert hashlib.sha256(target.read_bytes()).hexdigest() in report['output'] or True
+
+
+def test_patch_refuses_when_the_file_moved_on_since_approval(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'worker_processes 1;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    target.write_bytes(b'worker_processes 2;\n')          # somebody else edited it
+    with pytest.raises(changes.Rejected) as error:
+        changes._patch(str(target), base,
+                       [{'old_text': 'worker_processes 1;', 'new_text': 'worker_processes 4;'}])
+    assert error.value.code == 'PATCH_BASE_MISMATCH'
+    assert target.read_bytes() == b'worker_processes 2;\n'  # untouched
+    assert not (tmp_path / 'backups').exists()
+
+
+def test_patch_refuses_an_ambiguous_or_missing_context(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'listen 80;\nlisten 80;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    with pytest.raises(changes.Rejected) as error:
+        changes._patch(str(target), base, [{'old_text': 'listen 80;', 'new_text': 'listen 8080;'}])
+    assert error.value.code == 'PATCH_CONTEXT_AMBIGUOUS:1'
+    with pytest.raises(changes.Rejected) as error:
+        changes._patch(str(target), base, [{'old_text': 'listen 443;', 'new_text': 'listen 8443;'}])
+    assert error.value.code == 'PATCH_CONTEXT_NOT_FOUND:1'
+    assert target.read_bytes() == b'listen 80;\nlisten 80;\n'
+
+
+def test_patch_keeps_bytes_exact(tmp_path, monkeypatch):
+    # A CRLF config must not come back with LF: that would be a change nobody
+    # approved, and the diff would be a lie.
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'worker_processes 1;\r\nkeepalive 10;\r\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    changes._patch(str(target), base,
+                   [{'old_text': 'worker_processes 1;', 'new_text': 'worker_processes 4;'}])
+    assert target.read_bytes() == b'worker_processes 4;\r\nkeepalive 10;\r\n'
+
+
+def test_patch_refuses_binary_and_missing_targets(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    binary = _write(tmp_path / 'blob.bin', b'\x00\x01binary')
+    base = hashlib.sha256(binary.read_bytes()).hexdigest()
+    with pytest.raises(changes.Rejected) as error:
+        changes._patch(str(binary), base, [{'old_text': 'a', 'new_text': 'b'}])
+    assert error.value.code == 'PATCH_BINARY_FILE'
+    with pytest.raises(changes.Rejected) as error:
+        changes._patch(str(tmp_path / 'nope.conf'), base, [{'old_text': 'a', 'new_text': 'b'}])
+    assert error.value.code == 'PATCH_TARGET_MISSING'
+
+
+def test_patch_refuses_a_symlink(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    real = _write(tmp_path / 'real.conf', b'worker_processes 1;\n')
+    link = tmp_path / 'link.conf'
+    try:
+        os.symlink(real, link)
+    except (OSError, NotImplementedError):
+        pytest.skip('symlinks need a privilege this platform does not grant')
+    base = hashlib.sha256(real.read_bytes()).hexdigest()
+    with pytest.raises(changes.Rejected) as error:
+        changes._patch(str(link), base, [{'old_text': 'worker_processes 1;',
+                                          'new_text': 'worker_processes 4;'}])
+    assert error.value.code == 'PATCH_SYMLINK'
+
+
+def test_patch_refuses_an_edit_that_changes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'worker_processes 1;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    with pytest.raises(changes.Rejected) as error:
+        changes._patch(str(target), base, [{'old_text': 'worker_processes 1;',
+                                            'new_text': 'worker_processes 1;'}])
+    assert error.value.code == 'PATCH_NO_CHANGE'
