@@ -17,6 +17,7 @@ human-approval-only and never reachable unattended.
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -202,6 +203,11 @@ def execute(task, allowed_users, cancel_event=None, output_dir=None, credentials
     timeout = task.get('timeout_seconds', 120)
     if type(timeout) is not int or not 1 <= timeout <= 3600:
         return _failed(claim_id, 'INVALID_TIMEOUT')
+    # Preview: report what the change would do, touch nothing. The human is
+    # about to be asked "approve this diff", so the diff has to come from this
+    # host, not from the model (docs/file-change-preview.md).
+    if task.get('preview'):
+        return _preview_run(claim_id, steps)
 
     env = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
            'HOME': account.pw_dir, 'USER': run_as, 'LOGNAME': run_as, 'LANG': 'C.UTF-8'}
@@ -360,6 +366,91 @@ def _atomic_write_bytes(path, payload):
     os.replace(temporary, path)
 
 
+def _apply_text(text, edits):
+    """Apply each edit once, refusing missing or ambiguous context."""
+    result = text
+    for index, edit in enumerate(edits, 1):
+        old, new = edit['old_text'], edit['new_text']
+        count = result.count(old)
+        if count == 0:
+            raise Rejected('PATCH_CONTEXT_NOT_FOUND:%d' % index)
+        if count > 1:
+            raise Rejected('PATCH_CONTEXT_AMBIGUOUS:%d' % index)
+        result = result.replace(old, new, 1)
+    if result == text:
+        raise Rejected('PATCH_NO_CHANGE')
+    return result
+
+
+def _diff(path, before, after):
+    lines = list(difflib.unified_diff(before.splitlines(True), after.splitlines(True),
+                                      fromfile='a' + path, tofile='b' + path, n=3))
+    added = sum(1 for line in lines if line.startswith('+') and not line.startswith('+++'))
+    removed = sum(1 for line in lines if line.startswith('-') and not line.startswith('---'))
+    return ''.join(lines), added, removed
+
+
+def preview_patch(params):
+    """What ``_patch`` would do, as a diff. Reads the file, writes nothing."""
+    path = params['path']
+    data = _read_target(path)
+    if hashlib.sha256(data).hexdigest() != params['base_sha256']:
+        raise Rejected('PATCH_BASE_MISMATCH')
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Rejected('PATCH_NOT_UTF8')
+    patched = _apply_text(text, params['edits'])
+    diff, added, removed = _diff(path, text, patched)
+    return {'path': path, 'base_sha256': params['base_sha256'],
+            'result_sha256': hashlib.sha256(patched.encode('utf-8')).hexdigest(),
+            'diff': diff, 'added': added, 'removed': removed,
+            'file_mode': '%04o' % (os.stat(path).st_mode & 0o7777),
+            'file_size': len(data), 'truncated': False}
+
+
+def _preview_run(claim_id, steps):
+    """Report diffs for the file steps and ``previewed`` for everything else.
+
+    Non-file steps are not run: a `service.reload` in the same change set
+    depends on the edit that has not been approved yet.
+    """
+    previews, reports = [], []
+    for index, step in enumerate(steps, 1):
+        if step['action'] != 'file.patch':
+            reports.append({'step': index, 'action': step['action'], 'status': 'previewed',
+                            'exit_code': None, 'output': 'not executed during preview'})
+            continue
+        try:
+            preview = preview_patch(step['params'])
+        except Rejected as error:
+            return {'claim_id': claim_id, 'status': 'failed', 'exit_code': None,
+                    'stdout': '', 'stderr': '',
+                    'error_code': ('PREVIEW_REJECTED:' + error.code)[:100],
+                    'output_truncated': False, 'previews': [],
+                    'change_report': reports + [{'step': index, 'action': step['action'],
+                                                 'status': 'failed', 'exit_code': None,
+                                                 'output': error.code}]}
+        except OSError as error:
+            return {'claim_id': claim_id, 'status': 'failed', 'exit_code': None,
+                    'stdout': '', 'stderr': '',
+                    'error_code': 'PREVIEW_OS_ERROR:' + type(error).__name__,
+                    'output_truncated': False, 'previews': [],
+                    'change_report': reports + [{'step': index, 'action': step['action'],
+                                                 'status': 'failed', 'exit_code': None,
+                                                 'output': type(error).__name__}]}
+        preview['step_index'] = index
+        previews.append(preview)
+        reports.append({'step': index, 'action': step['action'], 'status': 'previewed',
+                        'exit_code': None,
+                        'output': 'diff +%d -%d' % (preview['added'], preview['removed'])})
+    body = '\n'.join('[%d] %s %s: %s' % (r['step'], r['action'], r['status'], r['output'])
+                     for r in reports)
+    return {'claim_id': claim_id, 'status': 'succeeded', 'exit_code': 0,
+            'stdout': body, 'stderr': '', 'error_code': None,
+            'output_truncated': False, 'previews': previews, 'change_report': reports}
+
+
 def _patch(path, base_sha256, edits):
     """Replace named snippets, only on the content the approval was made for.
 
@@ -378,17 +469,7 @@ def _patch(path, base_sha256, edits):
         text = data.decode('utf-8')
     except UnicodeDecodeError:
         raise Rejected('PATCH_NOT_UTF8')
-    result = text
-    for index, edit in enumerate(edits, 1):
-        old, new = edit['old_text'], edit['new_text']
-        count = result.count(old)
-        if count == 0:
-            raise Rejected('PATCH_CONTEXT_NOT_FOUND:%d' % index)
-        if count > 1:
-            raise Rejected('PATCH_CONTEXT_AMBIGUOUS:%d' % index)
-        result = result.replace(old, new, 1)
-    if result == text:
-        raise Rejected('PATCH_NO_CHANGE')
+    result = _apply_text(text, edits)
     payload = result.encode('utf-8')
     backup = _backup_original(path, data)
     _atomic_write_bytes(path, payload)

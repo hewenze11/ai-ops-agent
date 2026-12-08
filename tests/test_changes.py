@@ -288,3 +288,69 @@ def test_patch_refuses_an_edit_that_changes_nothing(tmp_path, monkeypatch):
         changes._patch(str(target), base, [{'old_text': 'worker_processes 1;',
                                             'new_text': 'worker_processes 1;'}])
     assert error.value.code == 'PATCH_NO_CHANGE'
+
+
+# --- preview (docs/file-change-preview.md, phase 2) -------------------------
+
+def test_preview_returns_a_diff_and_writes_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'worker_processes 1;\nkeepalive 10;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    preview = changes.preview_patch({'path': str(target), 'base_sha256': base,
+                                     'edits': [{'old_text': 'worker_processes 1;',
+                                                'new_text': 'worker_processes 4;'}]})
+    assert '-worker_processes 1;' in preview['diff']
+    assert '+worker_processes 4;' in preview['diff']
+    assert (preview['added'], preview['removed']) == (1, 1)
+    assert preview['base_sha256'] == base
+    assert len(preview['result_sha256']) == 64
+    # The whole point: the file did not move and no backup was made.
+    assert target.read_bytes() == b'worker_processes 1;\nkeepalive 10;\n'
+    assert not (tmp_path / 'backups').exists()
+
+
+def test_preview_refuses_a_stale_base(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'changed already;\n')
+    with pytest.raises(changes.Rejected) as error:
+        changes.preview_patch({'path': str(target), 'base_sha256': 'a' * 64,
+                               'edits': [{'old_text': 'a', 'new_text': 'b'}]})
+    assert error.value.code == 'PATCH_BASE_MISMATCH'
+
+
+def test_preview_run_skips_every_step_that_is_not_a_file_patch(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'worker_processes 1;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    steps = [
+        {'action': 'service.reload', 'params': {'unit': 'nginx'},
+         'program': '/usr/bin/systemctl', 'args': ['reload', 'nginx'],
+         'identity': 'systemd:nginx'},
+        {'action': 'file.patch',
+         'params': {'path': str(target), 'base_sha256': base,
+                    'edits': [{'old_text': 'worker_processes 1;',
+                               'new_text': 'worker_processes 4;'}]},
+         'program': '__builtin_patch__', 'args': [str(target)],
+         'identity': 'file:' + str(target)},
+    ]
+    report = changes._preview_run('c' * 24, steps)
+    assert report['status'] == 'succeeded' and report['exit_code'] == 0
+    assert [item['status'] for item in report['change_report']] == ['previewed', 'previewed']
+    assert 'not executed during preview' in report['change_report'][0]['output']
+    assert len(report['previews']) == 1 and report['previews'][0]['step_index'] == 2
+    assert target.read_bytes() == b'worker_processes 1;\n'
+
+
+def test_preview_run_reports_a_refusal_instead_of_a_diff(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'listen 80;\nlisten 80;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    report = changes._preview_run('c' * 24, [
+        {'action': 'file.patch',
+         'params': {'path': str(target), 'base_sha256': base,
+                    'edits': [{'old_text': 'listen 80;', 'new_text': 'listen 8080;'}]},
+         'program': '__builtin_patch__', 'args': [str(target)],
+         'identity': 'file:' + str(target)}])
+    assert report['status'] == 'failed'
+    assert report['error_code'] == 'PREVIEW_REJECTED:PATCH_CONTEXT_AMBIGUOUS:1'
+    assert report['previews'] == []
