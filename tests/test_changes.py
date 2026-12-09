@@ -477,3 +477,38 @@ def test_write_and_append_are_previewed_not_executed(tmp_path, monkeypatch):
         assert body['status'] == 'succeeded', body.get('error_code')
         assert body['previews'][0]['step_index'] == 1
     assert target.read_bytes() == b'keepalive 10;\n'
+
+
+def test_a_write_on_behalf_of_another_account_needs_that_account(tmp_path):
+    """The rename runs as run_as, so it is refused when that is not this process.
+
+    Writing the file as root and reporting run_as would name an account that
+    had nothing to do with the write, and would produce a file owned by root.
+    """
+    target = tmp_path / 'app.conf'
+    target.write_text('worker_processes 1;\n', encoding='utf-8')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    params = {'path': str(target), 'base_sha256': base, 'content': 'worker_processes 4;\n'}
+    with pytest.raises(changes.Rejected) as caught:
+        changes.preview_write(params, {'user': 4242, 'group': 4242})
+    assert caught.value.code == 'WRITE_IDENTITY_OWNER_MISMATCH'
+    assert target.read_text(encoding='utf-8') == 'worker_processes 1;\n'
+
+
+def test_no_owner_gate_when_the_write_is_ours(tmp_path, monkeypatch):
+    target = tmp_path / 'app.conf'
+    target.write_text('a\n', encoding='utf-8')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    params = {'path': str(target), 'base_sha256': base, 'content': 'b\n'}
+    assert changes.preview_write(params)['added'] == 1
+    assert changes.preview_write(params, {})['added'] == 1
+
+
+def test_write_identity_is_skipped_when_it_is_this_process():
+    if not hasattr(os, 'geteuid'):
+        pytest.skip('POSIX only')
+    assert changes._write_identity({}) is None
+    assert changes._write_identity(None) is None
+    assert changes._write_identity({'user': os.geteuid(), 'group': os.getgid()}) is None
+    assert changes._write_identity({'user': os.geteuid() + 1, 'group': os.getgid()}) == (
+        os.geteuid() + 1, os.getgid())

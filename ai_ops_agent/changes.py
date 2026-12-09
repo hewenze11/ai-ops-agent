@@ -23,6 +23,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 
 from .output import Spool
 
@@ -196,6 +197,15 @@ def execute(task, allowed_users, cancel_event=None, output_dir=None, credentials
         account = pwd.getpwnam(run_as)
     except (ImportError, KeyError):
         return _failed(claim_id, 'USER_NOT_FOUND')
+    # Switching identity needs root. Running the step as whoever owns the
+    # daemon while the receipt says run_as would be a lie about who touched the
+    # file, so it is refused instead of quietly degraded.
+    if _euid() is not None and _euid() != 0 and account.pw_uid != _euid():
+        return _failed(claim_id, 'USER_SWITCH_UNAVAILABLE')
+    identity = {}
+    if _euid() == 0:
+        identity = {'user': account.pw_uid, 'group': account.pw_gid,
+                    'extra_groups': os.getgrouplist(run_as, account.pw_gid), 'umask': 0o077}
     try:
         steps = validate(task)
     except Rejected as error:
@@ -219,14 +229,10 @@ def execute(task, allowed_users, cancel_event=None, output_dir=None, credentials
     # about to be asked "approve this diff", so the diff has to come from this
     # host, not from the model (docs/file-change-preview.md).
     if task.get('preview'):
-        return _preview_run(claim_id, steps)
+        return _preview_run(claim_id, steps, identity)
 
     env = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
            'HOME': account.pw_dir, 'USER': run_as, 'LOGNAME': run_as, 'LANG': 'C.UTF-8'}
-    identity = {}
-    if os.geteuid() == 0:
-        identity = {'user': account.pw_uid, 'group': account.pw_gid,
-                    'extra_groups': os.getgrouplist(run_as, account.pw_gid), 'umask': 0o077}
     reports, failed_at = [], None
     for index, step in enumerate(steps, 1):
         if cancel_event is not None and cancel_event.is_set():
@@ -276,20 +282,114 @@ def _run_step(step, env, identity, timeout, output_dir, cancel_event):
     if rebuilt is not None:
         step = dict(step, args=rebuilt[1](params))
     if action == 'file.write':
-        return _write(params['path'], params['content'], params.get('base_sha256'))
+        return _write(params['path'], params['content'], params.get('base_sha256'),
+                      identity, env)
     if action == 'file.append':
-        return _append(params['path'], params['line'], params['base_sha256'])
+        return _append(params['path'], params['line'], params['base_sha256'], identity, env)
     if action == 'file.patch':
-        return _patch(params['path'], params['base_sha256'], params['edits'])
+        return _patch(params['path'], params['base_sha256'], params['edits'], identity, env)
     if action == 'file.restore':
         return _restore(params['path'], params['base_sha256'],
-                        params['backup_id'], params['backup_sha256'])
+                        params['backup_id'], params['backup_sha256'], identity, env)
     proc = subprocess.run([step['program']] + step['args'], cwd='/', env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=timeout, start_new_session=True, **identity)
     text = (proc.stdout + proc.stderr)[:65536].decode('utf-8', 'replace')
     return {'status': 'succeeded' if proc.returncode == 0 else 'failed',
             'exit_code': proc.returncode, 'output': text}
+
+
+def _euid():
+    return os.geteuid() if hasattr(os, 'geteuid') else None
+
+
+def _write_identity(run_identity):
+    """(uid, gid) the write must land as, or None when that is this process.
+
+    A file written "as run_as" while the agent runs as root would come out
+    owned by root and would have skipped permissions the account does not
+    have: the receipt would name a user that had nothing to do with the write.
+    So the rename — the one step that makes new content visible — is handed to
+    a child process running as that account.
+    """
+    if not run_identity or run_identity.get('user') is None:
+        return None
+    if run_identity['user'] == _euid():
+        return None
+    return run_identity['user'], run_identity['group']
+
+
+def _check_owner(path, uid):
+    """Refuse to replace a file the target account does not own.
+
+    Renaming over a root-owned file as an unprivileged account would hand that
+    account a file it could not otherwise touch, so it is refused instead.
+    """
+    if uid == 0:
+        return
+    try:
+        owner = os.stat(path).st_uid
+    except FileNotFoundError:
+        return
+    if owner != uid:
+        raise Rejected('WRITE_IDENTITY_OWNER_MISMATCH')
+
+
+def _owner_gate(path, run_identity):
+    """Same refusal as the write, raised during preview so it is not approved."""
+    who = _write_identity(run_identity)
+    if who is not None:
+        _check_owner(path, who[0])
+
+
+_RENAME = ('import os, sys\n'
+           'try:\n'
+           '    os.replace(sys.argv[1], sys.argv[2])\n'
+           'except OSError as error:\n'
+           '    sys.stderr.write(type(error).__name__)\n'
+           '    sys.exit(1)\n')
+
+
+def _replace(path, temporary, run_identity, env):
+    """Move the new bytes into place, under the identity that was approved.
+
+    The temp file was written by this process; only the rename runs as the
+    target account, which is what decides whether that account may put a file
+    here at all (directory write permission) and who ends up owning it.
+    """
+    who = _write_identity(run_identity)
+    if who is None:
+        os.replace(temporary, path)
+        return
+    uid, gid = who
+    _check_owner(path, uid)
+    try:
+        # Owned by the account that renames it, or the file it produces would
+        # still belong to us.
+        os.chown(temporary, uid, gid)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise Rejected('WRITE_IDENTITY_OWNER_MISMATCH')
+    try:
+        proc = subprocess.run([sys.executable, '-c', _RENAME, temporary, path],
+                              cwd='/', env=env or {}, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=30, **run_identity)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise Rejected('WRITE_IDENTITY_UNAVAILABLE')
+    if proc.returncode != 0:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise Rejected('WRITE_IDENTITY_UNAVAILABLE')
 
 
 def _atomic_write(path, content, mode='w'):
@@ -316,7 +416,7 @@ def _atomic_write(path, content, mode='w'):
     return {'status': 'succeeded', 'exit_code': 0, 'output': 'wrote %d bytes to %s' % (len(content), path)}
 
 
-def _write(path, content, base_sha256=None):
+def _write(path, content, base_sha256=None, run_identity=None, env=None):
     """Replace a file's body, or create it when ``base_sha256`` is null.
 
     The base is what makes the write previewable: without it the model is
@@ -335,7 +435,8 @@ def _write(path, content, base_sha256=None):
     if base_sha256 is None:
         if os.path.exists(path):
             raise Rejected('CREATE_TARGET_EXISTS')
-        _atomic_write_bytes(path, payload)
+        _owner_gate(path, run_identity)
+        _atomic_write_bytes(path, payload, run_identity, env)
         return {'status': 'succeeded', 'exit_code': 0,
                 'output': 'created %s: %d bytes; result %s'
                           % (path, len(payload), hashlib.sha256(payload).hexdigest()[:12])}
@@ -345,14 +446,14 @@ def _write(path, content, base_sha256=None):
     if payload == data:
         raise Rejected('PATCH_NO_CHANGE')
     backup = _backup_original(path, data)
-    _atomic_write_bytes(path, payload)
+    _atomic_write_bytes(path, payload, run_identity, env)
     return {'status': 'succeeded', 'exit_code': 0,
             'output': 'rewrote %s: %d -> %d bytes; base %s; result %s; backup %s'
                       % (path, len(data), len(payload), base_sha256[:12],
                          hashlib.sha256(payload).hexdigest()[:12], backup)}
 
 
-def preview_write(params):
+def preview_write(params, run_identity=None):
     """What ``_write`` would do. Reads the file, writes nothing."""
     path, base = params['path'], params.get('base_sha256')
     try:
@@ -369,6 +470,7 @@ def preview_write(params):
         data, mode = b'', '0644'
     else:
         data = _read_target(path)
+        _owner_gate(path, run_identity)
         if hashlib.sha256(data).hexdigest() != base:
             raise Rejected('PATCH_BASE_MISMATCH')
         mode = '%04o' % (os.stat(path).st_mode & 0o7777)
@@ -429,7 +531,7 @@ def _backup_original(path, data):
     return target
 
 
-def _atomic_write_bytes(path, payload):
+def _atomic_write_bytes(path, payload, run_identity=None, env=None):
     """Same guarantee as _atomic_write, for content that must stay byte-exact.
 
     Text mode would translate newlines on write; a config file with CRLF would
@@ -445,7 +547,7 @@ def _atomic_write_bytes(path, payload):
         os.chmod(temporary, os.stat(path).st_mode & 0o7777)
     except FileNotFoundError:
         os.chmod(temporary, 0o644)
-    os.replace(temporary, path)
+    _replace(path, temporary, run_identity, env)
 
 
 def _apply_text(text, edits):
@@ -472,10 +574,11 @@ def _diff(path, before, after):
     return ''.join(lines), added, removed
 
 
-def preview_patch(params):
+def preview_patch(params, run_identity=None):
     """What ``_patch`` would do, as a diff. Reads the file, writes nothing."""
     path = params['path']
     data = _read_target(path)
+    _owner_gate(path, run_identity)
     if hashlib.sha256(data).hexdigest() != params['base_sha256']:
         raise Rejected('PATCH_BASE_MISMATCH')
     try:
@@ -491,7 +594,7 @@ def preview_patch(params):
             'file_size': len(data), 'truncated': False}
 
 
-def _preview_run(claim_id, steps):
+def _preview_run(claim_id, steps, run_identity=None):
     """Report diffs for the file steps and ``previewed`` for everything else.
 
     Non-file steps are not run: a `service.reload` in the same change set
@@ -506,7 +609,7 @@ def _preview_run(claim_id, steps):
                             'exit_code': None, 'output': 'not executed during preview'})
             continue
         try:
-            preview = previewer(step['params'])
+            preview = previewer(step['params'], run_identity)
         except Rejected as error:
             return {'claim_id': claim_id, 'status': 'failed', 'exit_code': None,
                     'stdout': '', 'stderr': '',
@@ -535,7 +638,7 @@ def _preview_run(claim_id, steps):
             'output_truncated': False, 'previews': previews, 'change_report': reports}
 
 
-def _patch(path, base_sha256, edits):
+def _patch(path, base_sha256, edits, run_identity=None, env=None):
     """Replace named snippets, only on the content the approval was made for.
 
     Order matters and is deliberate:
@@ -556,7 +659,7 @@ def _patch(path, base_sha256, edits):
     result = _apply_text(text, edits)
     payload = result.encode('utf-8')
     backup = _backup_original(path, data)
-    _atomic_write_bytes(path, payload)
+    _atomic_write_bytes(path, payload, run_identity, env)
     result_sha256 = hashlib.sha256(payload).hexdigest()
     return {'status': 'succeeded', 'exit_code': 0,
             'output': 'patched %s: %d edit(s), %d -> %d bytes; base %s; result %s; backup %s'
@@ -605,11 +708,12 @@ def _restore_inputs(path, base_sha256, backup_id, backup_sha256):
     return data, text, payload, restored, backup
 
 
-def preview_restore(params):
+def preview_restore(params, run_identity=None):
     """What undoing to a backup would change, without changing it."""
     path = params['path']
     data, text, payload, restored, backup = _restore_inputs(
         path, params['base_sha256'], params['backup_id'], params['backup_sha256'])
+    _owner_gate(path, run_identity)
     diff, added, removed = _diff(path, text, restored)
     return {'path': path, 'base_sha256': params['base_sha256'],
             'result_sha256': hashlib.sha256(payload).hexdigest(),
@@ -618,20 +722,20 @@ def preview_restore(params):
             'file_size': len(data), 'truncated': False, 'backup': backup}
 
 
-def _restore(path, base_sha256, backup_id, backup_sha256):
+def _restore(path, base_sha256, backup_id, backup_sha256, run_identity=None, env=None):
     """Put a backup back. The current content is backed up first, so undoing
     is itself undoable."""
     data, text, payload, restored, backup = _restore_inputs(
         path, base_sha256, backup_id, backup_sha256)
     keep = _backup_original(path, data)
-    _atomic_write_bytes(path, payload)
+    _atomic_write_bytes(path, payload, run_identity, env)
     return {'status': 'succeeded', 'exit_code': 0,
             'output': 'restored %s from %s: %d -> %d bytes; base %s; result %s; previous %s'
                       % (path, backup_id, len(data), len(payload), base_sha256[:12],
                          hashlib.sha256(payload).hexdigest()[:12], keep)}
 
 
-def _append(path, line, base_sha256):
+def _append(path, line, base_sha256, run_identity=None, env=None):
     """Append one line, only to the content the approval was made against.
 
     An append that does not name its base would silently drop lines written by
@@ -649,16 +753,17 @@ def _append(path, line, base_sha256):
     if len(payload) > MAX_PATCH_BYTES:
         raise Rejected('PATCH_TARGET_TOO_LARGE')
     backup = _backup_original(path, data)
-    _atomic_write_bytes(path, payload)
+    _atomic_write_bytes(path, payload, run_identity, env)
     return {'status': 'succeeded', 'exit_code': 0,
             'output': 'appended to %s: %d -> %d bytes; base %s; result %s; backup %s'
                       % (path, len(data), len(payload), base_sha256[:12],
                          hashlib.sha256(payload).hexdigest()[:12], backup)}
 
 
-def preview_append(params):
+def preview_append(params, run_identity=None):
     path = params['path']
     data = _read_target(path)
+    _owner_gate(path, run_identity)
     if hashlib.sha256(data).hexdigest() != params['base_sha256']:
         raise Rejected('PATCH_BASE_MISMATCH')
     try:
