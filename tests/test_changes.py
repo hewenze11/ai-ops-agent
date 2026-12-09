@@ -354,3 +354,60 @@ def test_preview_run_reports_a_refusal_instead_of_a_diff(tmp_path, monkeypatch):
     assert report['status'] == 'failed'
     assert report['error_code'] == 'PREVIEW_REJECTED:PATCH_CONTEXT_AMBIGUOUS:1'
     assert report['previews'] == []
+
+
+def test_restore_puts_the_backup_back_and_keeps_the_replaced_copy(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    (tmp_path / 'backups').mkdir()
+    original = b'worker_processes 1;\nkeepalive 10;\n'
+    name = '20261209T101500Z-%s-app.conf' % hashlib.sha256(original).hexdigest()[:12]
+    (tmp_path / 'backups' / name).write_bytes(original)
+    target = _write(tmp_path / 'app.conf', b'worker_processes 4;\nkeepalive 10;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+
+    preview = changes.preview_restore({'path': str(target), 'base_sha256': base,
+                                       'backup_id': name,
+                                       'backup_sha256': hashlib.sha256(original).hexdigest()})
+    assert '+worker_processes 1;' in preview['diff']
+    assert preview['result_sha256'] == hashlib.sha256(original).hexdigest()
+    assert target.read_bytes() == b'worker_processes 4;\nkeepalive 10;\n'
+
+    report = changes._restore(str(target), base, name,
+                              hashlib.sha256(original).hexdigest())
+    assert report['status'] == 'succeeded'
+    assert target.read_bytes() == original
+    # The replaced content is kept too, so the undo can be undone.
+    kept = [p for p in (tmp_path / 'backups').iterdir()
+            if hashlib.sha256(b'worker_processes 4;\nkeepalive 10;\n').hexdigest()[:12] in p.name]
+    assert len(kept) == 1
+
+
+def test_restore_refuses_a_backup_it_did_not_write(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    (tmp_path / 'backups').mkdir()
+    target = _write(tmp_path / 'app.conf', b'worker_processes 4;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    for bad in ('../etc/passwd', 'not-a-backup'):
+        with pytest.raises(changes.Rejected) as error:
+            changes.preview_restore({'path': str(target), 'base_sha256': base,
+                                     'backup_id': bad, 'backup_sha256': 'a' * 64})
+        assert error.value.code == 'RESTORE_BACKUP_ID_INVALID'
+
+
+def test_restore_refuses_a_backup_whose_bytes_changed(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    (tmp_path / 'backups').mkdir()
+    original = b'worker_processes 1;\n'
+    name = '20261209T101500Z-%s-app.conf' % hashlib.sha256(original).hexdigest()[:12]
+    (tmp_path / 'backups' / name).write_bytes(b'worker_processes 2;\n')
+    target = _write(tmp_path / 'app.conf', b'worker_processes 4;\n')
+    with pytest.raises(changes.Rejected) as error:
+        changes.preview_restore({'path': str(target),
+                                 'base_sha256': hashlib.sha256(target.read_bytes()).hexdigest(),
+                                 'backup_id': name,
+                                 'backup_sha256': hashlib.sha256(original).hexdigest()})
+    assert error.value.code == 'RESTORE_BACKUP_MISMATCH'
+
+
+def test_restore_is_never_auto_approved():
+    assert 'file.restore' in changes.NEVER_AUTO

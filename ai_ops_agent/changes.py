@@ -37,6 +37,9 @@ MAX_PATCH_BYTES = 8 * 1024 * 1024
 # Where the content a patch replaced is kept, so a bad write has a way back.
 BACKUP_ROOT = os.environ.get('AI_OPS_BACKUP_DIR', '/var/lib/ai-ops-agent/backups/files')
 SHA256 = r'^[0-9a-f]{64}$'
+# Same shape the control plane accepts: time, hash prefix, original file name.
+# Anything with a slash or a traversal cannot be a backup this platform wrote.
+BACKUP_ID = re.compile(r'^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}-[A-Za-z0-9._-]{1,128}$')
 
 
 class Rejected(Exception):
@@ -113,6 +116,7 @@ BUILDERS = {
     'file.write': ('__builtin_write__', lambda p: [_path(p['path'], 'path')]),
     'file.append': ('__builtin_append__', lambda p: [_path(p['path'], 'path')]),
     'file.patch': ('__builtin_patch__', lambda p: [_path(p['path'], 'path')]),
+    'file.restore': ('__builtin_restore__', lambda p: [_path(p['path'], 'path')]),
     'log.rotate': ('/usr/bin/truncate', lambda p: ['-s', '0', _path(p['path'], 'path')]),
     'disk.clean_temp': ('/usr/bin/find', lambda p: [_path(p['path'], 'path'), '-maxdepth', '1', '-type', 'f',
                                                    '-mtime', '+' + str(_int(p['days'], 'days')), '-delete']),
@@ -127,7 +131,7 @@ BUILDERS = {
 # decide(); repeating it here means a compromised control plane cannot slip one
 # through by simply marking it auto_approvable.
 NEVER_AUTO = frozenset({'shell.run', 'file.write', 'file.append', 'file.patch',
-                        'service.start', 'service.stop'})
+                        'file.restore', 'service.start', 'service.stop'})
 
 
 def payload_hash(asset_id, run_as, steps):
@@ -164,6 +168,10 @@ def validate(task):
             # params, so it is checked here rather than trusting the builder.
             _sha256(params.get('base_sha256'), 'base_sha256')
             _edits(params.get('edits'), 'edits')
+        if action == 'file.restore':
+            _sha256(params.get('base_sha256'), 'base_sha256')
+            _sha256(params.get('backup_sha256'), 'backup_sha256')
+            _match(BACKUP_ID, params.get('backup_id'), 'backup_id')
         if not os.path.isabs(program) and not program.startswith('__builtin'):
             raise Rejected('ACTION_PROGRAM_NOT_ABSOLUTE')
     # The approval must cover exactly this payload.
@@ -269,6 +277,9 @@ def _run_step(step, env, identity, timeout, output_dir, cancel_event):
         return _append(params['path'], params['line'])
     if action == 'file.patch':
         return _patch(params['path'], params['base_sha256'], params['edits'])
+    if action == 'file.restore':
+        return _restore(params['path'], params['base_sha256'],
+                        params['backup_id'], params['backup_sha256'])
     proc = subprocess.run([step['program']] + step['args'], cwd='/', env=env,
                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=timeout, start_new_session=True, **identity)
@@ -417,12 +428,13 @@ def _preview_run(claim_id, steps):
     """
     previews, reports = [], []
     for index, step in enumerate(steps, 1):
-        if step['action'] != 'file.patch':
+        if step['action'] not in ('file.patch', 'file.restore'):
             reports.append({'step': index, 'action': step['action'], 'status': 'previewed',
                             'exit_code': None, 'output': 'not executed during preview'})
             continue
         try:
-            preview = preview_patch(step['params'])
+            preview = (preview_restore(step['params']) if step['action'] == 'file.restore'
+                       else preview_patch(step['params']))
         except Rejected as error:
             return {'claim_id': claim_id, 'status': 'failed', 'exit_code': None,
                     'stdout': '', 'stderr': '',
@@ -478,6 +490,73 @@ def _patch(path, base_sha256, edits):
             'output': 'patched %s: %d edit(s), %d -> %d bytes; base %s; result %s; backup %s'
                       % (path, len(edits), len(data), len(payload),
                          base_sha256[:12], result_sha256[:12], backup)}
+
+
+def _backup_by_id(backup_id):
+    """Find one backup this platform wrote, refusing anything else.
+
+    The name carries the moment and the content hash, so a file dropped into
+    the backup directory by hand cannot be passed off as one: the params carry
+    the full hash and it is checked against the bytes.
+    """
+    if not isinstance(backup_id, str) or not BACKUP_ID.match(backup_id):
+        raise Rejected('RESTORE_BACKUP_ID_INVALID')
+    path = os.path.join(BACKUP_ROOT, backup_id)
+    if os.path.islink(path):
+        raise Rejected('RESTORE_BACKUP_SYMLINK')
+    if not os.path.exists(path):
+        raise Rejected('RESTORE_BACKUP_MISSING')
+    if not os.path.isfile(path):
+        raise Rejected('RESTORE_BACKUP_NOT_FILE')
+    return path
+
+
+def _restore_inputs(path, base_sha256, backup_id, backup_sha256):
+    data = _read_target(path)
+    if hashlib.sha256(data).hexdigest() != base_sha256:
+        raise Rejected('PATCH_BASE_MISMATCH')
+    backup = _backup_by_id(backup_id)
+    with open(backup, 'rb') as handle:
+        payload = handle.read(MAX_PATCH_BYTES + 1)
+    if len(payload) > MAX_PATCH_BYTES:
+        raise Rejected('PATCH_TARGET_TOO_LARGE')
+    if b'\x00' in payload:
+        raise Rejected('PATCH_BINARY_FILE')
+    if hashlib.sha256(payload).hexdigest() != backup_sha256:
+        raise Rejected('RESTORE_BACKUP_MISMATCH')
+    if payload == data:
+        raise Rejected('PATCH_NO_CHANGE')
+    try:
+        text, restored = data.decode('utf-8'), payload.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Rejected('PATCH_NOT_UTF8')
+    return data, text, payload, restored, backup
+
+
+def preview_restore(params):
+    """What undoing to a backup would change, without changing it."""
+    path = params['path']
+    data, text, payload, restored, backup = _restore_inputs(
+        path, params['base_sha256'], params['backup_id'], params['backup_sha256'])
+    diff, added, removed = _diff(path, text, restored)
+    return {'path': path, 'base_sha256': params['base_sha256'],
+            'result_sha256': hashlib.sha256(payload).hexdigest(),
+            'diff': diff, 'added': added, 'removed': removed,
+            'file_mode': '%04o' % (os.stat(path).st_mode & 0o7777),
+            'file_size': len(data), 'truncated': False, 'backup': backup}
+
+
+def _restore(path, base_sha256, backup_id, backup_sha256):
+    """Put a backup back. The current content is backed up first, so undoing
+    is itself undoable."""
+    data, text, payload, restored, backup = _restore_inputs(
+        path, base_sha256, backup_id, backup_sha256)
+    keep = _backup_original(path, data)
+    _atomic_write_bytes(path, payload)
+    return {'status': 'succeeded', 'exit_code': 0,
+            'output': 'restored %s from %s: %d -> %d bytes; base %s; result %s; previous %s'
+                      % (path, backup_id, len(data), len(payload), base_sha256[:12],
+                         hashlib.sha256(payload).hexdigest()[:12], keep)}
 
 
 def _append(path, line):
