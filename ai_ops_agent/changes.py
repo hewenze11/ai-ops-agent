@@ -172,6 +172,10 @@ def validate(task):
             _sha256(params.get('base_sha256'), 'base_sha256')
             _sha256(params.get('backup_sha256'), 'backup_sha256')
             _match(BACKUP_ID, params.get('backup_id'), 'backup_id')
+        if action == 'file.write' and params.get('base_sha256') is not None:
+            _sha256(params['base_sha256'], 'base_sha256')
+        if action == 'file.append':
+            _sha256(params.get('base_sha256'), 'base_sha256')
         if not os.path.isabs(program) and not program.startswith('__builtin'):
             raise Rejected('ACTION_PROGRAM_NOT_ABSOLUTE')
     # The approval must cover exactly this payload.
@@ -272,9 +276,9 @@ def _run_step(step, env, identity, timeout, output_dir, cancel_event):
     if rebuilt is not None:
         step = dict(step, args=rebuilt[1](params))
     if action == 'file.write':
-        return _write(params['path'], params['content'])
+        return _write(params['path'], params['content'], params.get('base_sha256'))
     if action == 'file.append':
-        return _append(params['path'], params['line'])
+        return _append(params['path'], params['line'], params['base_sha256'])
     if action == 'file.patch':
         return _patch(params['path'], params['base_sha256'], params['edits'])
     if action == 'file.restore':
@@ -312,8 +316,75 @@ def _atomic_write(path, content, mode='w'):
     return {'status': 'succeeded', 'exit_code': 0, 'output': 'wrote %d bytes to %s' % (len(content), path)}
 
 
-def _write(path, content):
-    return _atomic_write(path, content, 'w')
+def _write(path, content, base_sha256=None):
+    """Replace a file's body, or create it when ``base_sha256`` is null.
+
+    The base is what makes the write previewable: without it the model is
+    asking to overwrite content nobody was shown, which is the whole failure
+    this gate exists to stop. Null base means "this must be a new file" and is
+    refused when the file turns out to exist.
+    """
+    try:
+        payload = content.encode('utf-8')
+    except UnicodeEncodeError:
+        raise Rejected('PATCH_NOT_UTF8')
+    if len(payload) > MAX_PATCH_BYTES:
+        raise Rejected('PATCH_TARGET_TOO_LARGE')
+    if os.path.islink(path):
+        raise Rejected('PATCH_SYMLINK')
+    if base_sha256 is None:
+        if os.path.exists(path):
+            raise Rejected('CREATE_TARGET_EXISTS')
+        _atomic_write_bytes(path, payload)
+        return {'status': 'succeeded', 'exit_code': 0,
+                'output': 'created %s: %d bytes; result %s'
+                          % (path, len(payload), hashlib.sha256(payload).hexdigest()[:12])}
+    data = _read_target(path)
+    if hashlib.sha256(data).hexdigest() != base_sha256:
+        raise Rejected('PATCH_BASE_MISMATCH')
+    if payload == data:
+        raise Rejected('PATCH_NO_CHANGE')
+    backup = _backup_original(path, data)
+    _atomic_write_bytes(path, payload)
+    return {'status': 'succeeded', 'exit_code': 0,
+            'output': 'rewrote %s: %d -> %d bytes; base %s; result %s; backup %s'
+                      % (path, len(data), len(payload), base_sha256[:12],
+                         hashlib.sha256(payload).hexdigest()[:12], backup)}
+
+
+def preview_write(params):
+    """What ``_write`` would do. Reads the file, writes nothing."""
+    path, base = params['path'], params.get('base_sha256')
+    try:
+        payload = params['content'].encode('utf-8')
+    except UnicodeEncodeError:
+        raise Rejected('PATCH_NOT_UTF8')
+    if len(payload) > MAX_PATCH_BYTES:
+        raise Rejected('PATCH_TARGET_TOO_LARGE')
+    if os.path.islink(path):
+        raise Rejected('PATCH_SYMLINK')
+    if base is None:
+        if os.path.exists(path):
+            raise Rejected('CREATE_TARGET_EXISTS')
+        data, mode = b'', '0644'
+    else:
+        data = _read_target(path)
+        if hashlib.sha256(data).hexdigest() != base:
+            raise Rejected('PATCH_BASE_MISMATCH')
+        mode = '%04o' % (os.stat(path).st_mode & 0o7777)
+    if payload == data:
+        raise Rejected('PATCH_NO_CHANGE')
+    try:
+        before = data.decode('utf-8')
+        after = payload.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Rejected('PATCH_NOT_UTF8')
+    diff, added, removed = _diff(path, before, after)
+    return {'path': path, 'base_sha256': base,
+            'result_sha256': hashlib.sha256(payload).hexdigest(),
+            'diff': diff, 'added': added, 'removed': removed,
+            'file_mode': mode, 'file_size': len(data), 'truncated': False,
+            'create': base is None}
 
 
 def _read_target(path):
@@ -428,13 +499,14 @@ def _preview_run(claim_id, steps):
     """
     previews, reports = [], []
     for index, step in enumerate(steps, 1):
-        if step['action'] not in ('file.patch', 'file.restore'):
+        previewer = {'file.patch': preview_patch, 'file.restore': preview_restore,
+                     'file.write': preview_write, 'file.append': preview_append}.get(step['action'])
+        if previewer is None:
             reports.append({'step': index, 'action': step['action'], 'status': 'previewed',
                             'exit_code': None, 'output': 'not executed during preview'})
             continue
         try:
-            preview = (preview_restore(step['params']) if step['action'] == 'file.restore'
-                       else preview_patch(step['params']))
+            preview = previewer(step['params'])
         except Rejected as error:
             return {'claim_id': claim_id, 'status': 'failed', 'exit_code': None,
                     'stdout': '', 'stderr': '',
@@ -559,10 +631,50 @@ def _restore(path, base_sha256, backup_id, backup_sha256):
                          hashlib.sha256(payload).hexdigest()[:12], keep)}
 
 
-def _append(path, line):
-    with open(path, 'a', encoding='utf-8') as handle:
-        handle.write(line if line.endswith('\n') else line + '\n')
-    return {'status': 'succeeded', 'exit_code': 0, 'output': 'appended to ' + path}
+def _append(path, line, base_sha256):
+    """Append one line, only to the content the approval was made against.
+
+    An append that does not name its base would silently drop lines written by
+    somebody else between the proposal and the write.
+    """
+    data = _read_target(path)
+    if hashlib.sha256(data).hexdigest() != base_sha256:
+        raise Rejected('PATCH_BASE_MISMATCH')
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Rejected('PATCH_NOT_UTF8')
+    added_line = line if line.endswith('\n') else line + '\n'
+    payload = (text + added_line).encode('utf-8')
+    if len(payload) > MAX_PATCH_BYTES:
+        raise Rejected('PATCH_TARGET_TOO_LARGE')
+    backup = _backup_original(path, data)
+    _atomic_write_bytes(path, payload)
+    return {'status': 'succeeded', 'exit_code': 0,
+            'output': 'appended to %s: %d -> %d bytes; base %s; result %s; backup %s'
+                      % (path, len(data), len(payload), base_sha256[:12],
+                         hashlib.sha256(payload).hexdigest()[:12], backup)}
+
+
+def preview_append(params):
+    path = params['path']
+    data = _read_target(path)
+    if hashlib.sha256(data).hexdigest() != params['base_sha256']:
+        raise Rejected('PATCH_BASE_MISMATCH')
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Rejected('PATCH_NOT_UTF8')
+    added_line = params['line'] if params['line'].endswith('\n') else params['line'] + '\n'
+    payload = (text + added_line).encode('utf-8')
+    if len(payload) > MAX_PATCH_BYTES:
+        raise Rejected('PATCH_TARGET_TOO_LARGE')
+    diff, added, removed = _diff(path, text, text + added_line)
+    return {'path': path, 'base_sha256': params['base_sha256'],
+            'result_sha256': hashlib.sha256(payload).hexdigest(),
+            'diff': diff, 'added': added, 'removed': removed,
+            'file_mode': '%04o' % (os.stat(path).st_mode & 0o7777),
+            'file_size': len(data), 'truncated': False}
 
 
 def _mask(text, literals):

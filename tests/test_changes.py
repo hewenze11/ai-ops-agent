@@ -411,3 +411,69 @@ def test_restore_refuses_a_backup_whose_bytes_changed(tmp_path, monkeypatch):
 
 def test_restore_is_never_auto_approved():
     assert 'file.restore' in changes.NEVER_AUTO
+
+
+def test_write_requires_the_content_it_was_written_against(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'worker_processes 1;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+
+    preview = changes.preview_write({'path': str(target), 'content': 'worker_processes 4;\n',
+                                     'base_sha256': base})
+    assert '+worker_processes 4;' in preview['diff'] and preview['create'] is False
+    assert target.read_bytes() == b'worker_processes 1;\n'
+
+    report = changes._write(str(target), 'worker_processes 4;\n', base)
+    assert report['status'] == 'succeeded'
+    assert target.read_bytes() == b'worker_processes 4;\n'
+    assert len(list((tmp_path / 'backups').iterdir())) == 1
+
+    with pytest.raises(changes.Rejected) as error:
+        changes._write(str(target), 'worker_processes 8;\n', base)   # stale base
+    assert error.value.code == 'PATCH_BASE_MISMATCH'
+    assert target.read_bytes() == b'worker_processes 4;\n'
+
+
+def test_write_without_a_base_creates_and_refuses_to_overwrite(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = tmp_path / 'new.conf'
+    preview = changes.preview_write({'path': str(target), 'content': 'listen 80;\n',
+                                     'base_sha256': None})
+    assert preview['create'] is True and preview['file_size'] == 0
+    changes._write(str(target), 'listen 80;\n', None)
+    assert target.read_bytes() == b'listen 80;\n'
+    with pytest.raises(changes.Rejected) as error:
+        changes._write(str(target), 'listen 81;\n', None)
+    assert error.value.code == 'CREATE_TARGET_EXISTS'
+    assert target.read_bytes() == b'listen 80;\n'
+
+
+def test_append_keeps_the_line_it_appended_to(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'keepalive 10;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    preview = changes.preview_append({'path': str(target), 'line': 'tcp_nodelay on;',
+                                      'base_sha256': base})
+    assert preview['added'] == 1 and preview['removed'] == 0
+    changes._append(str(target), 'tcp_nodelay on;', base)
+    assert target.read_bytes() == b'keepalive 10;\ntcp_nodelay on;\n'
+    with pytest.raises(changes.Rejected) as error:
+        changes._append(str(target), 'late line;', base)
+    assert error.value.code == 'PATCH_BASE_MISMATCH'
+
+
+def test_write_and_append_are_previewed_not_executed(tmp_path, monkeypatch):
+    monkeypatch.setattr(changes, 'BACKUP_ROOT', str(tmp_path / 'backups'))
+    target = _write(tmp_path / 'app.conf', b'keepalive 10;\n')
+    base = hashlib.sha256(target.read_bytes()).hexdigest()
+    for action, params in (('file.write', {'path': str(target), 'content': 'keepalive 32;\n',
+                                           'base_sha256': base}),
+                           ('file.append', {'path': str(target), 'line': 'x;',
+                                            'base_sha256': base})):
+        step = {'action': action, 'params': params, 'program': '__builtin_' +
+                ('write__' if action == 'file.write' else 'append__'),
+                'args': [str(target)], 'identity': 'file:' + str(target)}
+        body = changes._preview_run('c' * 24, [step])
+        assert body['status'] == 'succeeded', body.get('error_code')
+        assert body['previews'][0]['step_index'] == 1
+    assert target.read_bytes() == b'keepalive 10;\n'
