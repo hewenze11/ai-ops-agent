@@ -6,6 +6,8 @@
 #
 # 部署后请编辑配置文件：$AI_OPS_AGENT_DIR/agent.json
 # 需要填入主服务注册资产时返回的 asset_id 与一次性 Token。
+#
+# 参数：-y/--yes 不交互；--no-hardening 不写资源保护；-d=/路径 安装目录
 
 set -euo pipefail
 
@@ -13,10 +15,12 @@ APP_NAME="ai-ops-agent"
 IMAGE_DEFAULT="ghcr.io/hewenze11/ai-ops-agent:latest"
 INSTALL_DIR="${AI_OPS_AGENT_DIR:-/opt/ai-ops-agent}"
 ASSUME_YES=0
+HARDENING=1
 
 for arg in "$@"; do
   case "$arg" in
     -y|--yes) ASSUME_YES=1 ;;
+    --no-hardening) HARDENING=0 ;;
     -d=*|--dir=*) INSTALL_DIR="${arg#*=}" ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed -e 's/^# \{0,1\}//' -e '/^set -euo/d'; exit 0 ;;
   esac
@@ -113,6 +117,33 @@ services:
       options: { max-size: "10m", max-file: "3" }
 EOF
 ok "已写入 docker-compose.yml"
+
+# Same reasoning as the control plane: weights, not quotas, and an override file
+# so nobody has to remember an extra -f later. The agent is the thing that
+# reports pressure, so it has to outlive the pressure it reports.
+OVERRIDE="$INSTALL_DIR/docker-compose.override.yml"
+if [ "$HARDENING" -eq 1 ]; then
+  $SUDO tee "$OVERRIDE" >/dev/null <<'EOF'
+services:
+  agent:
+    oom_score_adj: -900
+    mem_reservation: 64m
+    # Docker converts shares to cgroup v2 cpu.weight non-linearly
+    # (1024 -> 100, 2048 -> 174); 2432 is what actually lands on 2x.
+    cpu_shares: 2432
+    blkio_config:
+      weight: 30        # -> io.weight ~203 on cgroup v2
+EOF
+  if ( cd "$INSTALL_DIR" && docker compose config -q >/dev/null 2>&1 ); then
+    ok "已启用资源保护：OOM 优先级 -900、CPU/IO 权重 2 倍、内存软下限 64M"
+  else
+    $SUDO mv "$OVERRIDE" "$OVERRIDE.unsupported"
+    warn "当前 Docker/Compose 不支持这些参数，已跳过资源保护（不影响使用）"
+  fi
+else
+  $SUDO rm -f "$OVERRIDE"
+  ok "已按 --no-hardening 跳过资源保护"
+fi
 
 step "下一步"
 warn "请先编辑 $cfg 填入 asset_id 与 Token，然后执行："

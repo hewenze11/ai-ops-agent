@@ -18,7 +18,7 @@ User={user}
 ExecStart={executable} --config {config}
 Restart=on-failure
 RestartSec=5
-{harden}ProtectSystem=strict
+{resilience}{harden}ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
 ReadWritePaths={journal}
@@ -28,6 +28,18 @@ MemoryDenyWriteExecute=yes
 
 [Install]
 WantedBy=multi-user.target
+"""
+
+# Resilience, not hardening: these do not restrict the agent, they decide who wins
+# when the machine is starving. An agent that is the first thing the OOM killer
+# takes cannot report the death that just happened, which defeats the whole point
+# of the black box. Weights (200 = twice the default share) rather than quotas,
+# so a busy agent still gets the whole machine when nothing else wants it.
+RESILIENCE = """# Survive pressure long enough to report it.
+OOMScoreAdjust=-900
+CPUWeight=200
+IOWeight=200
+MemoryMin=64M
 """
 
 # Hardening that is compatible with dropping into another account. An agent that
@@ -46,11 +58,13 @@ CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_CHOWN CAP_DAC_OVERRIDE CAP_KILL 
 """
 
 
-def unit_text(asset_id, user, executable, config, journal, harden=None):
+def unit_text(asset_id, user, executable, config, journal, harden=None, resilience=None):
     if harden is None:
         harden = HARDEN_ROOT if user != 'root' else HARDEN_SWITCH
+    if resilience is None:
+        resilience = RESILIENCE
     return UNIT.format(asset_id=asset_id, user=user, executable=executable, config=config,
-                       journal=journal, harden=harden)
+                       journal=journal, harden=harden, resilience=resilience)
 
 
 def _agent_executable():
@@ -101,7 +115,11 @@ def build(args):
     else:
         config['server_url'] = args.server_url
         config['agent_token'] = args.token
-    return config, unit_text(args.asset_id, run_as, _agent_executable(), args.config, config['journal_dir']), run_as, warnings
+    resilience = '' if getattr(args, 'no_hardening', False) else RESILIENCE
+    return (config,
+            unit_text(args.asset_id, run_as, _agent_executable(), args.config, config['journal_dir'],
+                      resilience=resilience),
+            run_as, warnings)
 
 
 def _parse_controller(spec, allow_loopback_http):
@@ -137,6 +155,8 @@ def main():
     parser.add_argument('--allow-loopback-http', action='store_true')
     parser.add_argument('--allow-root-readonly', action='store_true',
                         help='allow the readonly channel to run as root (no kernel-level floor)')
+    parser.add_argument('--no-hardening', action='store_true',
+                        help='leave out the OOM/CPU/IO weights (e.g. when the host manages resources)')
     parser.add_argument('--print-only', action='store_true')
     parser.add_argument('--no-start', action='store_true')
     args = parser.parse_args()

@@ -425,7 +425,13 @@ class Worker:
         self.controllers = controllers_of(config)
         # Short bookkeeping lock only: a slow controller never blocks another.
         self._heartbeat_lock = threading.Lock()
-        self._heartbeat_state = {c['name']: {'seq': 0, 'results': {}, 'telemetry': True} for c in self.controllers}
+        self._heartbeat_state = {c['name']: {'seq': 0, 'results': {}, 'telemetry': True, 'blackbox': True}
+                                 for c in self.controllers}
+        # The record that outlives this process: pressure samples and life-cycle
+        # events, kept on disk so a crash is still visible after the restart.
+        from .blackbox import BlackBox
+        self.blackbox = BlackBox(self.journal / 'blackbox', self.instance_id)
+        self.blackbox.start()
         # Execution-level bookkeeping: which controller currently owns a slot,
         # and what each is running. Multiple slots exist (§52: one controller's
         # work must not block itself), but a controller only ever occupies one:
@@ -462,6 +468,9 @@ class Worker:
         # number it does not control.
         body['waiting_controllers'] = queued
         body['max_concurrent_tasks'] = self.max_concurrent
+        # Sample on the heartbeat we were sending anyway: pressure no one
+        # recorded is pressure no one can explain afterwards.
+        self.blackbox.maybe_sample(self._activity())
         name = controller['name']
         with self._heartbeat_lock:
             state = self._heartbeat_state[name]
@@ -474,26 +483,27 @@ class Worker:
                     'session_id': self.instance_id, 'controller': name, 'attempt_seq': seq,
                     'previous_results': [{'attempt_seq': n, 'outcome': outcome}
                         for n, outcome in sorted(state['results'].items()) if seq-10 <= n < seq]}
+            if state['blackbox']:
+                record = self.blackbox.batch(name)
+                if record is not None:
+                    body['blackbox'] = record
         outcome = 'unconfirmed'
         try:
             response = request(controller, self.prefix + '/heartbeat', body, timeout=3)
             if isinstance(response, dict) and response.get('accepted') is True:
                 outcome = 'acknowledged'
+            if isinstance(response, dict) and response.get('blackbox_ack'):
+                self.blackbox.acknowledge(response['blackbox_ack'])
             return response
         except urllib.error.HTTPError as error:
-            # Old strict 1.2 services reject only the new optional field. Never
-            # downgrade on auth failures, timeouts, or invalid nested telemetry.
-            unsupported = False
-            if error.code == 422 and 'heartbeat_telemetry' in body:
-                try:
-                    detail = json.loads(error.read(8193)).get('detail', [])
-                    unsupported = isinstance(detail, list) and len(detail) == 1 and detail[0].get('type') == 'extra_forbidden' and detail[0].get('loc') == ['body', 'heartbeat_telemetry']
-                except (ValueError, TypeError, AttributeError):
-                    pass
-            if not unsupported:
+            # An older strict service rejects only the extension it does not
+            # know. Anything else (auth, timeout, malformed nested value) must
+            # surface instead of silently dropping the field.
+            field = self._rejected_extension(error, body) if error.code == 422 else None
+            if field is None:
                 raise
             with self._heartbeat_lock:
-                state['telemetry'] = False
+                state[field] = False
             # A real second HTTP attempt: reserve another sequence, no hidden
             # retry masquerading as the failed first attempt's ACK.
             return self.heartbeat(controller)
@@ -606,6 +616,41 @@ class Worker:
                 pass
             entry["phase"] = "acknowledged"
             atomic_json(path, entry)
+
+    @staticmethod
+    def _rejected_extension(error, body):
+        """Which optional extension the control plane refused, if that is why.
+
+        Only an ``extra_forbidden`` on a field we actually sent counts. A 422
+        about the value we sent (bad nested data, wrong length) must surface:
+        stripping the field and carrying on would hide our own bug forever.
+        """
+        try:
+            detail = json.loads(error.read(8193)).get('detail', [])
+        except (ValueError, TypeError, AttributeError):
+            return None
+        if not (isinstance(detail, list) and len(detail) == 1):
+            return None
+        item = detail[0]
+        if not isinstance(item, dict) or item.get('type') != 'extra_forbidden':
+            return None
+        loc = item.get('loc') or []
+        if len(loc) != 2 or loc[0] != 'body' or loc[1] not in body:
+            return None
+        return {'heartbeat_telemetry': 'telemetry', 'blackbox': 'blackbox'}.get(loc[1])
+
+    def _activity(self):
+        """What this host was doing when the sample was taken.
+
+        A pressure reading without the work that caused it is unauditable: 90%
+        memory looks the same whether the agent was idle or running a build.
+        """
+        with self._slots_lock:
+            owner = self._active_controller()
+            task = self._busy_task_of(owner) if owner else None
+        if owner is None:
+            return 'idle'
+        return owner + ':' + (task or '')[:8]
 
     def _active_controller(self):
         """Which controller owns this host right now (None when idle).
@@ -849,6 +894,19 @@ def main():
     lock = open(folder / "agent.lock", "a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     worker = Worker(config)
+
+    def _shutdown(signum, frame):
+        # A systemd stop is a clean stop: say so, so the next start does not
+        # report it as a crash. SIGKILL skips this, which is exactly the
+        # distinction the black box is built to preserve.
+        worker.blackbox.mark_clean()
+        raise SystemExit(0)
+
+    for signal_number in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(signal_number, _shutdown)
+        except (OSError, ValueError):
+            pass
     while True:
         try:
             worked = worker.once()
@@ -865,6 +923,7 @@ def main():
             if args.once:
                 raise SystemExit(1)
             time.sleep(5)
+    worker.blackbox.mark_clean()
 
 
 if __name__ == "__main__":

@@ -72,10 +72,35 @@ def test_build_flags_a_missing_readonly_account(monkeypatch):
     assert any('allow_root_readonly' in line for line in warnings)
 
 
+def test_unit_keeps_the_agent_out_of_the_oom_killer_queue():
+    """The agent reports outages; if it dies first there is nobody left to say
+    what happened. Weights, not quotas: when the machine is idle the agent may
+    still use all of it."""
+    unit = service.unit_text('h1', 'aiops', '/opt/x/ai-ops-agent', '/etc/ai-ops-agent/config.json',
+                             '/var/lib/ai-ops-agent')
+    assert 'OOMScoreAdjust=-900' in unit
+    assert 'CPUWeight=200' in unit
+    assert 'IOWeight=200' in unit
+    assert 'MemoryMin=64M' in unit
+    assert 'MemoryMax' not in unit and 'CPUQuota' not in unit
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='reads /etc/passwd structure via pwd')
+def test_no_hardening_leaves_the_unit_without_weights(monkeypatch):
+    args = _args(user=['aiops'])
+    args.no_hardening = True
+    monkeypatch.setattr(service, '_agent_executable', lambda: '/opt/x/ai-ops-agent')
+    _config, unit, _run_as, _warnings = service.build(args)
+    assert 'OOMScoreAdjust' not in unit and 'MemoryMin' not in unit
+    # The security hardening is a different concern and stays.
+    assert 'NoNewPrivileges=yes' in unit
+
+
 def _args(user, allow_root_readonly=False):
     class A:
         pass
     args = A()
+    args.no_hardening = False
     args.asset_id = 'h1'
     args.config = '/etc/ai-ops-agent/config.json'
     args.journal_dir = '/var/lib/ai-ops-agent'
