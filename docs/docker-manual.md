@@ -35,7 +35,22 @@ sudo chmod 600 config.json
 - `journal_dir`：保持 `/var/lib/ai-ops-agent`，Compose将宿主 `journal/` 挂到这里。
 - `allow_loopback_http`：一般保持false。只有下面的本机回环测试才改true。
 
-### 没有HTTPS域名，怎么试？
+### 没有HTTPS域名，怎么连？
+
+**推荐：用主服务的自签证书，不需要域名。**
+
+主服务上用 `ai-ops-tls init --host <控制面IP>` 生成证书并起 TLS 入口，然后把输出的
+指纹填进 Agent 配置：
+
+```json
+{"url": "https://8.140.32.209", "pin": "sha256/…", "ca_file": "/etc/aiops-controller-ca.pem"}
+```
+
+`pin` 和 `ca_file` 二选一即可（都给就同时校验链条与指纹）。指纹在握手阶段、
+请求发出之前比对，不对就断开，token 不会送出去。详见主服务仓库
+`docs/operations.md` 的「TLS：给 Agent 的证书不需要域名」。
+
+**临时试一下（隧道，别当正式方案）：**
 
 如果主服务就在Agent宿主，URL填 `http://127.0.0.1:8765`，`allow_loopback_http`填true。
 

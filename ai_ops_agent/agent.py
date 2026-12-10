@@ -42,6 +42,31 @@ def _validate_endpoint(url_text, token, allow_loopback_http):
         raise ValueError("Invalid controller token")
 
 
+def _tls_fields(source):
+    """`ca_file` and `pin` come from the same place as the URL they belong to.
+
+    Both are optional: a controller with a real public certificate needs
+    neither (the system trust store answers). They are validated here rather
+    than at connect time, because an agent that only discovers a bad pin after
+    a task is claimed will lose that task.
+    """
+    import re
+    out = {}
+    pin = source.get("pin")
+    if pin is not None:
+        if not isinstance(pin, str) or not re.fullmatch(r"sha256/[A-Za-z0-9+/]{43}=", pin):
+            raise ValueError("controller pin must look like sha256/<base64 of the SPKI hash>")
+        out["pin"] = pin
+    ca_file = source.get("ca_file")
+    if ca_file is not None:
+        if not isinstance(ca_file, str) or not Path(ca_file).is_absolute():
+            raise ValueError("controller ca_file must be an absolute path")
+        if not Path(ca_file).is_file():
+            raise ValueError("controller ca_file does not exist: %s" % ca_file)
+        out["ca_file"] = ca_file
+    return out
+
+
 def controllers_of(config):
     """Normalize config into a list of enabled controllers.
 
@@ -55,7 +80,8 @@ def controllers_of(config):
         return [{"name": "default", "url": config["server_url"],
                  "token": config["agent_token"], "enabled": True,
                  "trust": 'own' if config.get('own') is True else 'cooperative',
-                 "controller_id": config.get('controller_id') if isinstance(config.get('controller_id'), str) else None}]
+                 "controller_id": config.get('controller_id') if isinstance(config.get('controller_id'), str) else None,
+                 **_tls_fields(config)}]
     if not isinstance(raw, list) or not raw:
         raise ValueError("controllers must be a non-empty list")
     names, result = set(), []
@@ -77,7 +103,8 @@ def controllers_of(config):
                        # not of the agent: the same host may be owned by one
                        # control plane and merely cooperate with another.
                        "trust": 'own' if item.get('own') is True else 'cooperative',
-                       "controller_id": item.get('controller_id') if isinstance(item.get('controller_id'), str) else None})
+                       "controller_id": item.get('controller_id') if isinstance(item.get('controller_id'), str) else None,
+                       **_tls_fields(item)})
     if not any(c["enabled"] for c in result):
         raise ValueError("At least one controller must be enabled")
     return result
@@ -129,8 +156,10 @@ def request(config, path, body, timeout=30):
     req = urllib.request.Request(_url_of(config).rstrip("/") + path,
         data=json.dumps(body).encode(), method="POST",
         headers={"Authorization": "Bearer " + _token_of(config), "Content-Type": "application/json"})
-    # Never use environment-configured proxies for a credential-bearing request.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    # Never use environment-configured proxies for a credential-bearing request,
+    # and pin the controller's certificate before the token leaves this process.
+    from .tls import opener_for
+    opener = opener_for(config)
     try:
         with opener.open(req, timeout=timeout) as response:
             raw = response.read(2_000_001)

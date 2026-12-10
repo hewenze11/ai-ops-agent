@@ -5,7 +5,9 @@
       "name": "main",
       "url": "https://control.example.com",
       "token": "REPLACE_WITH_ASSET_TOKEN_FROM_CONSOLE",
-      "enabled": true
+      "enabled": true,
+      "pin": "sha256/REPLACE_WITH_SPKI_PIN_FROM_ai-ops-tls",
+      "ca_file": "/etc/aiops-controller-ca.pem"
     }
   ],
   "allowed_users": ["aiops"],
