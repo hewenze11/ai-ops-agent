@@ -34,7 +34,12 @@ WHITELIST = {
     'journal_logs': '/usr/bin/journalctl',
     'k8s_get': '/usr/bin/kubectl',
     'k8s_logs': '/usr/bin/kubectl',
+    'listening_ports': '/usr/bin/ss',
+    'network_info': '/usr/bin/ip',
+    'systemd_overview': '/usr/bin/systemctl',
 }
+
+JOURNAL_PRIORITIES = ('emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug')
 
 FORBIDDEN_ARG_PREFIXES = (
     '-fprintf', '-fprint', '-fls', '--output', '--log-file', '--output-',
@@ -131,6 +136,15 @@ def derive_argv(tool, params):
             if not UNIT_RE.match(str(unit)):
                 raise Rejected('UNIT_INVALID')
             argv += ['-u', str(unit)]
+        priority = params.get('priority')
+        if priority is not None:
+            if str(priority) not in JOURNAL_PRIORITIES:
+                raise Rejected('PRIORITY_INVALID')
+            argv += ['-p', str(priority)]
+        since = params.get('since_minutes')
+        if since is not None:
+            since = _int_param(since, 1, 10080, 'SINCE_INVALID')
+            argv += ['--since', '%d minutes ago' % since]
         return argv + ['--output=short-iso']
     if tool == 'k8s_get':
         namespace = str(params.get('namespace') or 'default')
@@ -155,6 +169,29 @@ def derive_argv(tool, params):
             raise Rejected('NAMESPACE_INVALID')
         lines = _int_param(params.get('lines', 200), 1, 2000, 'LINES_INVALID')
         return ['logs', str(name), '-n', namespace, '--tail', str(lines)]
+    if tool == 'listening_ports':
+        return ['-lntup']
+    if tool == 'network_info':
+        shapes = {
+            'addresses': ['-br', 'addr'],
+            'routes': ['route', 'show'],
+            'links': ['-br', 'link'],
+            'neighbors': ['neigh', 'show'],
+        }
+        what = str(params.get('what') or '')
+        if what not in shapes:
+            raise Rejected('NETWORK_KIND_INVALID')
+        return shapes[what]
+    if tool == 'systemd_overview':
+        shapes = {
+            'failed': ['--failed', '--no-pager', '--plain'],
+            'timers': ['list-timers', '--all', '--no-pager', '--plain'],
+            'services': ['list-units', '--type=service', '--no-pager', '--plain'],
+        }
+        kind = str(params.get('kind') or '')
+        if kind not in shapes:
+            raise Rejected('SYSTEMD_KIND_INVALID')
+        return shapes[kind]
     return None
 
 

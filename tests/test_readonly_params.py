@@ -154,3 +154,29 @@ def test_validate_rejects_tampered_params_even_when_args_look_fine(monkeypatch):
                     args=['--number', '--', '/etc/shadow'])
     with pytest.raises(readonly.Rejected, match='PATH_ESCAPES_ROOT'):
         readonly.validate(tampered)
+
+def test_journal_window_and_priority_are_structured():
+    assert readonly.derive_argv('journal_logs', {'since_minutes': 30, 'priority': 'err'}) == \
+        ['--no-pager', '-n', '200', '-p', 'err', '--since', '30 minutes ago', '--output=short-iso']
+    for bad in ({'since_minutes': 0}, {'since_minutes': 10081}, {'since_minutes': True},
+                {'since_minutes': '30 minutes ago'}, {'priority': 'err; reboot'}):
+        with pytest.raises(readonly.Rejected):
+            readonly.derive_argv('journal_logs', bad)
+
+
+def test_network_and_systemd_tools_are_fixed_shapes():
+    assert readonly.derive_argv('listening_ports', {}) == ['-lntup']
+    assert readonly.derive_argv('network_info', {'what': 'addresses'}) == ['-br', 'addr']
+    assert readonly.derive_argv('network_info', {'what': 'routes'}) == ['route', 'show']
+    assert readonly.derive_argv('network_info', {'what': 'links'}) == ['-br', 'link']
+    assert readonly.derive_argv('network_info', {'what': 'neighbors'}) == ['neigh', 'show']
+    assert readonly.derive_argv('systemd_overview', {'kind': 'failed'}) == \
+        ['--failed', '--no-pager', '--plain']
+    assert readonly.derive_argv('systemd_overview', {'kind': 'timers'}) == \
+        ['list-timers', '--all', '--no-pager', '--plain']
+    assert readonly.derive_argv('systemd_overview', {'kind': 'services'}) == \
+        ['list-units', '--type=service', '--no-pager', '--plain']
+    with pytest.raises(readonly.Rejected):
+        readonly.derive_argv('network_info', {'what': 'addr; id'})
+    with pytest.raises(readonly.Rejected):
+        readonly.derive_argv('systemd_overview', {'kind': 'stop'})
