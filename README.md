@@ -2,7 +2,19 @@
 
 独立 Linux 执行端，版本 `0.1.0.dev3`，当前发送执行协议 `1.2`（多主服务；不宣称兼容任意旧服务端）。**执行链路预览，不是生产版本。**不调用LLM、不需要模型Key、不管理聊天和记忆。
 
-## 手工容器部署（从零配置）
+## 单机容器部署
+
+版本 Release 提供安装脚本及镜像包。安装器先取同版本镜像；镜像仓库不可用时，从该 Release 下载并核对 SHA-256 后导入。脚本仅准备镜像和目录，不会用示例凭据启动容器。
+
+```sh
+curl -fsSL https://github.com/hewenze11/ai-ops-agent/releases/latest/download/install.sh | bash
+sudoedit /opt/ai-ops-agent/agent.json
+sudo docker compose --project-directory /opt/ai-ops-agent up -d --pull never
+```
+
+先填真实资产 ID、Agent Token 和控制面地址。同机可用 `http://127.0.0.1:8765`（按主服务实际端口修改）；远程必须使用 HTTPS。
+
+### 手工构建或配置
 
 见 **[docs/docker-manual.md](docs/docker-manual.md)**：自己填 `config.json`、准备挂载目录，再 `docker compose pull && docker compose up -d --no-build`。镜像内无控制面地址、Token或旧日记；Dockerfile可独立构建。
 

@@ -128,8 +128,21 @@ def validate_config(config):
         raise ValueError("allow_root_readonly must be true or false")
     if config.get("allow_root_readonly") is True:
         import pwd as _pwd
-        if not any(_pwd.getpwnam(u).pw_uid == 0 for u in config["allowed_users"] if u):
+        try:
+            uids = [_pwd.getpwnam(user).pw_uid for user in config["allowed_users"]]
+        except (KeyError, TypeError) as error:
+            raise ValueError("allow_root_readonly requires valid local allowed_users") from error
+        if 0 not in uids:
             raise ValueError("allow_root_readonly is set but no allowed account is root")
+    if 'health_checks' in config:
+        from .health_probe import parse_policy as parse_health_checks
+        parse_health_checks(config['health_checks'], config['allowed_users'])
+    if 'docker_read' in config:
+        from .docker_read import parse_policy as parse_docker_read
+        parse_docker_read(config['docker_read'], config['allowed_users'])
+    if 'scoped_nginx_patches' in config:
+        from .scoped_patch import parse_policy
+        parse_policy(config['scoped_nginx_patches'], config['allowed_users'])
     if not Path(config["journal_dir"]).is_absolute():
         raise ValueError("journal_dir must be absolute")
     controllers_of(config)
@@ -251,7 +264,7 @@ class ControlRejected(Exception):
 
 
 def dispatch(task, allowed_users, cancel_event=None, output_dir=None, credentials=None, controller=None,
-             allow_root_readonly=False):
+             allow_root_readonly=False, scoped_nginx_patches=None, docker_read=None, health_checks=None):
     """Route a claimed task to the right executor by its ``kind``.
 
     - missing kind   -> "shell": tasks from a pre-1.3 control plane.
@@ -269,6 +282,12 @@ def dispatch(task, allowed_users, cancel_event=None, output_dir=None, credential
     if kind == "shell":
         return execute(task, allowed_users, cancel_event, output_dir)
     if kind == "readonly":
+        if str(task.get('tool')).startswith('health_') or task.get('program') == '__builtin_health_probe__':
+            from . import health_probe
+            return health_probe.execute(task, allowed_users, controller, health_checks, cancel_event)
+        if str(task.get('tool')).startswith('docker_') or task.get('program') == '__builtin_docker_read__':
+            from . import docker_read as docker_reader
+            return docker_reader.execute(task, allowed_users, controller, docker_read, cancel_event, credentials)
         from . import readonly
         return readonly.execute(task, allowed_users, cancel_event, credentials=credentials,
                                allow_root_readonly=allow_root_readonly)
@@ -282,7 +301,8 @@ def dispatch(task, allowed_users, cancel_event=None, output_dir=None, credential
     if kind == "change":
         from . import changes
         return changes.execute(task, allowed_users, cancel_event, output_dir,
-                               credentials=credentials, controller=controller)
+                               credentials=credentials, controller=controller,
+                               scoped_nginx_patches=scoped_nginx_patches, health_checks=health_checks)
     return failure(task, "UNSUPPORTED_KIND:" + str(kind)[:40])
 
 
@@ -620,6 +640,10 @@ class Worker:
 
     def flush_pending(self):
         for path in sorted(self.journal.glob("*.json")):
+            # A live worker's durable "started" receipt is not crash evidence.
+            with self._slots_lock:
+                if path.name.split('.', 1)[0] in self._active:
+                    continue
             entry = json.loads(path.read_text())
             if entry["phase"] == "acknowledged":
                 continue
@@ -736,6 +760,11 @@ class Worker:
         makes one controller's batch able to overlap with itself (§52).
         """
         self.flush_pending()
+        with self._slots_lock:
+            # The execution claim may become available as soon as the server
+            # accepts a preview, before that thread releases its UUID slot.
+            if any((self.journal / (task_id + '.preview.json')).exists() for task_id in self._active):
+                return False
         worked = False
         for controller in self.controllers:
             if controller["enabled"] is not True:
@@ -788,7 +817,13 @@ class Worker:
         # UUID normalization prevents remote paths from becoming local filenames.
         if str(uuid.UUID(task["id"])) != task["id"] or task.get("asset_id") != self.asset_id:
             raise ValueError("Invalid task identity")
-        path = self.journal / (task["id"] + ".json")
+        # A verified patch has two claims under the same task UUID. Keep the
+        # read-only preview receipt; never let it replace the write journal.
+        verified = (task.get('kind') == 'change' and isinstance(task.get('steps'), list)
+                    and len(task['steps']) == 1 and isinstance(task['steps'][0], dict)
+                    and task['steps'][0].get('program') == '__verified_patch_v1__')
+        suffix = '.preview.json' if verified and task.get('preview') is True else '.json'
+        path = self.journal / (task['id'] + suffix)
         if path.exists():
             # A duplicate delivery must never launch a second process.
             old = json.loads(path.read_text())
@@ -843,7 +878,10 @@ class Worker:
             try:
                 result = dispatch(task, self.allowed_users, cancelled, self.journal / task['id'],
                                   credentials=self.credentials, controller=controller,
-                                  allow_root_readonly=getattr(self, 'allow_root_readonly', False))
+                                  allow_root_readonly=getattr(self, 'allow_root_readonly', False),
+                                  scoped_nginx_patches=self.config.get('scoped_nginx_patches'),
+                                  docker_read=self.config.get('docker_read'),
+                                  health_checks=self.config.get('health_checks'))
                 entry.update(phase='result_ready', result=result)
                 atomic_json(path, entry)
                 self.send_result(controller, task, result)

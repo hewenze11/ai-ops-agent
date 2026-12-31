@@ -1,0 +1,9 @@
+# Separate Linux test image; building runtime must not implicitly build this.
+FROM python:3.12-slim
+ARG PIP_INDEX_URL=https://pypi.org/simple
+WORKDIR /src
+COPY pyproject.toml LICENSE ./
+COPY ai_ops_agent ./ai_ops_agent
+COPY tests ./tests
+COPY tools ./tools
+RUN pip install --no-cache-dir '.[test]' && python -m pytest -q

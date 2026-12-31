@@ -55,13 +55,16 @@ def test_reveal_still_obeys_the_readonly_whitelist():
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='needs the real /usr/bin binaries')
-def test_reveal_argv_is_validated_like_a_normal_read():
-    with pytest.raises(readonly.Rejected) as error:
-        readonly.validate(task(tool='read_file', args=['csrftoken']))
-    assert error.value.code == 'ARGV_INVALID'
-    with pytest.raises(readonly.Rejected) as error:
-        readonly.validate(task(args=['--number', '--', '/etc/link-to-somewhere']))
-    assert error.value.code in ('PATH_SYMLINKED', 'PATH_NOT_READABLE')
+def test_reveal_argv_is_validated_like_a_normal_read(tmp_path):
+    target = tmp_path / 'fixture.log'
+    target.write_text('fixture only\n')
+    link = tmp_path / 'link.log'
+    link.symlink_to(target)
+    for argv, error in [(['fixture.log'], 'ARGV_INVALID'),
+                        (['--number', '--', str(link)], 'PATH_SYMLINKED')]:
+        result = reveal.execute(task(args=argv), ['nobody'])
+        assert result['status'] == 'failed'
+        assert result['error_code'] == 'READONLY_REJECTED:' + error
 
 
 def test_run_as_must_be_granted_to_this_turn():
@@ -86,7 +89,11 @@ def test_reveal_refuses_root_without_the_readonly_opt_out():
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='needs pwd and a real account')
 def test_reveal_reports_what_a_normal_read_would_have_masked():
-    result = reveal.execute(task(), ['nobody'])
+    import os
+    import pwd
+    euid = os.geteuid()
+    user = 'nobody' if euid == 0 else pwd.getpwuid(euid).pw_name
+    result = reveal.execute(task(run_as=user, execution_users=[user]), [user])
     assert result['status'] == 'succeeded'
     assert result['revealed_segments'] == 0
     # Never claims credential handles: the values are in the body already, and

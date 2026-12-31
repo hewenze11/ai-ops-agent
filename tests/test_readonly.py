@@ -34,15 +34,20 @@ def test_unknown_tool_and_unknown_kind_shapes_are_rejected():
 
 
 @pytest.mark.parametrize('args', [
-    ['--number', '--', '/etc/passwd', '-fprintf'],   # output redirection
+    ['--number', '--', '/etc/hostname', '/etc/hosts'],
     ['--number', '--', 'relative/path'],
-    ['--number', '--', '/etc/pass\nwd'],
+    ['--number', '--', '/tmp/fixture\nname'],
     [],
     'not-a-list',
 ])
-def test_bad_argv_rejected(args):
-    with pytest.raises(readonly.Rejected):
+def test_bad_argv_rejected(args, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(readonly, 'os', SimpleNamespace(
+        stat=lambda path: SimpleNamespace(st_mode=0o100755),
+        access=lambda path, mode: True, X_OK=os.X_OK))
+    with pytest.raises(readonly.Rejected) as error:
         readonly.validate(task(args=args))
+    assert error.value.code == 'ARGV_INVALID'
 
 
 def test_shell_metacharacters_are_not_interpreted(monkeypatch):

@@ -96,15 +96,15 @@ def build(args):
     warnings = []
     if run_as == 'root':
         import pwd as _pwd
-        root_allowed = any(_pwd.getpwnam(u).pw_uid == 0 for u in args.user if u)
-        if root_allowed and not args.allow_root_readonly:
+        try:
+            allowed_uids = [_pwd.getpwnam(user).pw_uid for user in args.user]
+        except KeyError as error:
+            raise SystemExit(f'Unknown local execution account: {error.args[0]}') from error
+        if allowed_uids and all(uid == 0 for uid in allowed_uids) and not args.allow_root_readonly:
             # The read channel refuses root without this flag (§7), so an
             # operator who really wants it must see why it is off.
             warnings.append('readonly runs as root: enable allow_root_readonly in the config (0600) '
                             'only if this machine has no least-privilege account to switch into')
-        elif not root_allowed:
-            warnings.append('allowed_users has no readonly-capable non-root account; '
-                            'readonly tasks will fail with USER_NOT_ALLOWED')
     config = {'allow_loopback_http': args.allow_loopback_http,
               'allow_root_readonly': bool(args.allow_root_readonly),
               'asset_id': args.asset_id,

@@ -11,8 +11,17 @@
 
 set -euo pipefail
 
-APP_NAME="ai-ops-agent"
-IMAGE_DEFAULT="ghcr.io/hewenze11/ai-ops-agent:latest"
+# Release CI replaces this with the tag of the assets served alongside the script.
+RELEASE_TAG=""
+IMAGE_REPO="ghcr.io/hewenze11/ai-ops-agent"
+DEFAULT_IMAGE="$IMAGE_REPO:${RELEASE_TAG:-latest}"
+IMAGE="${AI_OPS_AGENT_IMAGE:-$DEFAULT_IMAGE}"
+if [ -n "$RELEASE_TAG" ]; then
+  RELEASE_URL="https://github.com/hewenze11/ai-ops-agent/releases/download/$RELEASE_TAG"
+else
+  RELEASE_URL="https://github.com/hewenze11/ai-ops-agent/releases/latest/download"
+fi
+RELEASE_BASE="${AI_OPS_AGENT_RELEASE_BASE:-$RELEASE_URL}"
 INSTALL_DIR="${AI_OPS_AGENT_DIR:-/opt/ai-ops-agent}"
 ASSUME_YES=0
 HARDENING=1
@@ -35,8 +44,13 @@ step(){ printf '\n%s==> %s%s\n' "$c_info" "$*" "$c_reset"; }
 
 ask_yes_no() {
   if [ "$ASSUME_YES" -eq 1 ]; then return 0; fi
-  if [ ! -t 0 ]; then warn "非交互环境，默认不安装：$1"; return 1; fi
-  local reply; read -r -p "$1 [y/N] " reply </dev/tty || true
+  local reply tty_fd
+  if ! { exec {tty_fd}</dev/tty; } 2>/dev/null; then
+    warn "非交互环境，默认不安装：$1"; return 1
+  fi
+  printf '%s [y/N] ' "$1" >&2
+  read -r reply <&"$tty_fd" || true
+  exec {tty_fd}<&-
   case "$reply" in [yY]|[yY][eE][sS]) return 0 ;; *) return 1 ;; esac
 }
 require_sudo() {
@@ -60,17 +74,54 @@ if printf '%s\n' "${missing[@]:-}" | grep -q docker; then
   fi
 fi
 require_sudo
+$SUDO docker compose version >/dev/null 2>&1 || { err "缺少 Docker Compose v2，请先安装后重跑。"; exit 1; }
+$SUDO docker info >/dev/null 2>&1 || { err "Docker 守护进程不可用，请启动后重跑。"; exit 1; }
+
+step "准备镜像 $IMAGE"
+[[ "$IMAGE" =~ ^[a-zA-Z0-9./:@_-]+$ ]] || { err "镜像引用格式无效。"; exit 1; }
+if $SUDO docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  ok "本机已有该镜像"
+elif timeout 900 $SUDO docker pull "$IMAGE"; then
+  ok "镜像拉取完成"
+elif [ "$IMAGE" = "$DEFAULT_IMAGE" ]; then
+  step "镜像仓库拉取失败，改用发布包"
+  FALLBACK_DIR="$(mktemp -d)"
+  trap 'rm -rf -- "$FALLBACK_DIR"' EXIT
+  asset=ai-ops-agent-image.tar.gz
+  if ! curl -fL --retry 3 --retry-delay 2 -# -o "$FALLBACK_DIR/$asset" "$RELEASE_BASE/$asset" ||
+     ! curl -fsSL --retry 3 -o "$FALLBACK_DIR/$asset.sha256" "$RELEASE_BASE/$asset.sha256"; then
+    err "镜像文件或校验文件下载失败。"; exit 1
+  fi
+  if ! read -r expected _ < "$FALLBACK_DIR/$asset.sha256" || ! [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    err "发布包校验文件无效。"; exit 1
+  fi
+  if ! (cd "$FALLBACK_DIR" && printf '%s  %s\n' "$expected" "$asset" | sha256sum --check --status); then
+    err "发布包镜像 SHA-256 校验失败。"; exit 1
+  fi
+  load_out="$($SUDO docker load -i "$FALLBACK_DIR/$asset")" || { err "镜像导入失败。"; exit 1; }
+  loaded="$(printf '%s\n' "$load_out" | awk '/^Loaded image: /{print $3}')"
+  if [ -n "$RELEASE_TAG" ]; then
+    [ "$loaded" = "$IMAGE" ] || { err "发布包内镜像不匹配：应为 $IMAGE"; exit 1; }
+  else
+    [[ "$loaded" == "$IMAGE_REPO":v* && "$loaded" =~ ^[a-zA-Z0-9./:_-]+$ ]] || { err "发布包内镜像不是 Agent 的版本标签。"; exit 1; }
+    IMAGE="$loaded"
+  fi
+  $SUDO docker image inspect "$IMAGE" >/dev/null 2>&1 || { err "导入后找不到镜像 $IMAGE"; exit 1; }
+  ok "镜像已导入（$IMAGE）"
+else
+  err "指定镜像拉取失败：$IMAGE"; exit 1
+fi
 
 step "准备专属目录 $INSTALL_DIR"
 if [ ! -e "$INSTALL_DIR" ]; then
   $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR"
-  $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR/journal"
-  $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR/work"
-  $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR/logs"
-  ok "已创建 journal / work / logs"
-else
-  ok "目录已存在：$INSTALL_DIR"
 fi
+for folder in journal work logs; do
+  if [ ! -d "$INSTALL_DIR/$folder" ]; then
+    $SUDO install -d -m 700 -o 10001 -g 10001 "$INSTALL_DIR/$folder"
+  fi
+done
+ok "journal / work / logs 已就绪"
 
 cfg="$INSTALL_DIR/agent.json"
 if [ -f "$cfg" ]; then
@@ -83,7 +134,7 @@ else
   "controllers": [
     {
       "name": "main",
-      "url": "http://主服务IP:8765",
+      "url": "http://127.0.0.1:8765",
       "token": "在此填入该资产的一次性Agent Token",
       "enabled": true
     }
@@ -98,10 +149,10 @@ EOF
 fi
 
 step "写入 Compose 文件"
-$SUDO tee "$INSTALL_DIR/docker-compose.yml" >/dev/null <<'EOF'
+sed "s|__AI_OPS_AGENT_IMAGE__|$IMAGE|" <<'EOF' | $SUDO tee "$INSTALL_DIR/docker-compose.yml" >/dev/null
 services:
   agent:
-    image: ${AI_OPS_AGENT_IMAGE:-ghcr.io/hewenze11/ai-ops-agent:latest}
+    image: ${AI_OPS_AGENT_IMAGE:-__AI_OPS_AGENT_IMAGE__}
     restart: unless-stopped
     init: true
     network_mode: host
@@ -134,7 +185,7 @@ services:
     blkio_config:
       weight: 30        # -> io.weight ~203 on cgroup v2
 EOF
-  if ( cd "$INSTALL_DIR" && docker compose config -q >/dev/null 2>&1 ); then
+  if $SUDO docker compose --project-directory "$INSTALL_DIR" -f "$INSTALL_DIR/docker-compose.yml" -f "$OVERRIDE" config -q >/dev/null 2>&1; then
     ok "已启用资源保护：OOM 优先级 -900、CPU/IO 权重 2 倍、内存软下限 64M"
   else
     $SUDO mv "$OVERRIDE" "$OVERRIDE.unsupported"
@@ -147,7 +198,9 @@ fi
 
 step "下一步"
 warn "请先编辑 $cfg 填入 asset_id 与 Token，然后执行："
-say "  cd $INSTALL_DIR && sudo docker compose pull && sudo docker compose up -d"
+say "  同机部署使用 http://127.0.0.1:8765（按主服务实际端口修改）；远程主服务必须使用 HTTPS。"
+say "  容器版默认只访问容器内的文件与账号，不代表宿主机权限。"
+printf '  sudo docker compose --project-directory %q up -d --pull never\n' "$INSTALL_DIR"
 say ""
-say "  查看日志：cd $INSTALL_DIR && sudo docker compose logs -f agent"
+printf '  查看日志：sudo docker compose --project-directory %q logs -f agent\n' "$INSTALL_DIR"
 say "  配置文件：$cfg"

@@ -98,6 +98,43 @@ def test_crash_recovery_reports_unknown_not_execute(tmp_path, monkeypatch):
     assert json.loads((tmp_path / (t["id"] + ".json")).read_text())["phase"] == "acknowledged"
 
 
+def test_live_verified_patch_is_not_recovered_as_a_crash(tmp_path, monkeypatch):
+    worker = Worker(config(tmp_path))
+    t = task()
+    path = tmp_path / (t['id'] + '.json')
+    atomic_json(path, {'phase': 'started', 'task': t})
+    worker._active[t['id']] = 'default'
+    def unexpected(*args, **kwargs):
+        pytest.fail('A live worker must not produce a recovery result')
+    monkeypatch.setattr('ai_ops_agent.agent.request', unexpected)
+    worker.flush_pending()
+    assert json.loads(path.read_text())['phase'] == 'started'
+
+
+def test_verified_preview_and_write_have_separate_journal_entries(tmp_path, monkeypatch):
+    worker = Worker(config(tmp_path))
+    base = task(kind='change', steps=[{'program': '__verified_patch_v1__'}])
+    proposed = [dict(base, preview=True), dict(base, claim_id='second-claim')]
+    seen = []
+
+    def request(config, path, body, **kwargs):
+        if path.endswith('/claim'):
+            return {'protocol_version': '1.3', 'task': proposed.pop(0)}
+        return {'accepted': True}
+
+    def dispatch(task, *args, **kwargs):
+        seen.append(task.get('preview', False))
+        return {'claim_id': task['claim_id'], 'status': 'succeeded', 'exit_code': 0}
+
+    monkeypatch.setattr('ai_ops_agent.agent.request', request)
+    monkeypatch.setattr('ai_ops_agent.agent.dispatch', dispatch)
+    assert worker.once() and worker.wait_idle(3)
+    assert worker.once() and worker.wait_idle(3)
+    assert seen == [True, False]
+    for suffix in ('.preview.json', '.json'):
+        assert json.loads((tmp_path / (base['id'] + suffix)).read_text())['phase'] == 'acknowledged'
+
+
 def test_saved_result_retried_without_execution(tmp_path, monkeypatch):
     t = task()
     result = {"claim_id": t["claim_id"], "status": "succeeded", "exit_code": 0}

@@ -11,7 +11,7 @@ import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='needs real accounts and execve')
 
-from ai_ops_agent import agent, readonly  # noqa: E402
+from ai_ops_agent import agent, readonly, reveal  # noqa: E402
 
 
 def _account(name):
@@ -49,25 +49,42 @@ def test_readonly_as_root_runs_when_opted_in(monkeypatch):
     assert result['stdout'].strip()
 
 
+def _config(**overrides):
+    return {'asset_id': 'h1', 'allowed_users': ['root'], 'journal_dir': '/tmp',
+            'server_url': 'https://control.example.com', 'agent_token': 't' * 32,
+            **overrides}
+
+
 def test_config_refuses_the_flag_without_a_root_account():
-    config = {'asset_id': 'h1', 'allowed_users': ['nobody_nonexistent_user_'],
-              'journal_dir': '/tmp', 'controllers': [], 'allow_root_readonly': True,
-              'url': 'https://control.example.com', 'token': 't' * 32}
-    with pytest.raises(ValueError):
-        agent.validate_config(config)
+    with pytest.raises(ValueError, match='no allowed account is root'):
+        agent.validate_config(_config(allowed_users=['nobody'], allow_root_readonly=True))
+
+
+def test_config_refuses_an_unknown_account_when_enabling_root_readonly():
+    with pytest.raises(ValueError, match='requires valid local allowed_users'):
+        agent.validate_config(_config(allowed_users=['root', 'fixture_missing_local_user'],
+                                      allow_root_readonly=True))
 
 
 def test_config_refuses_a_non_boolean_flag():
-    config = {'asset_id': 'h1', 'allowed_users': ['root'], 'journal_dir': '/tmp',
-              'controllers': [], 'allow_root_readonly': 'yes', 'url': 'https://x', 'token': 't'}
-    with pytest.raises(ValueError):
-        agent.validate_config(config)
+    with pytest.raises(ValueError, match='must be true or false'):
+        agent.validate_config(_config(allow_root_readonly='yes'))
 
 
 def test_config_default_is_off():
-    """A config written before this flag existed must keep the old behaviour of
-    the read channel being able to run only as its listed accounts, and root
-    only if it was listed."""
-    config = {'asset_id': 'h1', 'allowed_users': ['root'], 'journal_dir': '/tmp',
-              'controllers': [], 'url': 'https://x', 'token': 't'}
-    assert agent.validate_config(config).get('allow_root_readonly') is None
+    assert agent.validate_config(_config()).get('allow_root_readonly', False) is False
+
+
+@pytest.mark.parametrize('executor', [readonly.execute, reveal.execute])
+def test_nonroot_daemon_refuses_a_different_allowed_identity(executor, monkeypatch):
+    account = _account('nobody')
+    assert account is not None and account.pw_uid != 0
+    monkeypatch.setattr(os, 'geteuid', lambda: account.pw_uid + 1)
+
+    def unexpected_exec(*args, **kwargs):
+        pytest.fail('must not execute using the daemon identity')
+
+    monkeypatch.setattr(subprocess, 'run', unexpected_exec)
+    result = executor(_readonly_task('nobody'), ['nobody'])
+    assert result['status'] == 'failed'
+    assert result['error_code'] == 'CANNOT_SWITCH_USER'

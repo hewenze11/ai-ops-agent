@@ -29,14 +29,37 @@ WHITELIST = {
     'file_stat': '/usr/bin/stat',
     'disk_usage': '/usr/bin/df',
     'memory_info': '/usr/bin/free',
+    'host_load': '/usr/bin/head',
+    'host_uptime': '/usr/bin/head',
+    'disk_io_counters': '/usr/bin/head',
     'process_list': '/usr/bin/ps',
     'service_status': '/usr/bin/systemctl',
     'journal_logs': '/usr/bin/journalctl',
     'k8s_get': '/usr/bin/kubectl',
     'k8s_logs': '/usr/bin/kubectl',
+    'k8s_events': '/usr/bin/kubectl',
+    'k8s_rollout_status': '/usr/bin/kubectl',
+    'k8s_rollout_history': '/usr/bin/kubectl',
     'listening_ports': '/usr/bin/ss',
     'network_info': '/usr/bin/ip',
     'systemd_overview': '/usr/bin/systemctl',
+    'systemd_service_details': '/usr/bin/systemctl',
+    'systemd_service_dependencies': '/usr/bin/systemctl',
+    'package_version': '/usr/bin/dpkg-query',
+}
+
+HOST_SNAPSHOT_PATHS = {
+    'host_load': '/proc/loadavg',
+    'host_uptime': '/proc/uptime',
+    'disk_io_counters': '/proc/diskstats',
+}
+
+DPKG_PACKAGE = r'[a-z0-9][a-z0-9+.-]{1,127}(?::[a-z0-9][a-z0-9-]{0,31})?'
+
+SYSTEMD_SERVICE = r'[A-Za-z0-9_][A-Za-z0-9_.@:-]{0,118}\.service'
+SYSTEMD_SERVICE_FIELDS = {
+    'systemd_service_details': 'Id,LoadState,ActiveState,SubState,UnitFileState,Result,ExecMainCode,ExecMainStatus,NRestarts',
+    'systemd_service_dependencies': 'Id,LoadState,Requires,Wants,Requisite,BindsTo,PartOf,After,Before',
 }
 
 JOURNAL_PRIORITIES = ('emerg', 'alert', 'crit', 'err', 'warning', 'notice', 'info', 'debug')
@@ -75,6 +98,35 @@ _READONLY_TOOLS = frozenset(WHITELIST)
 UNIT_RE = re.compile(r'^[A-Za-z0-9@._\\:-]{1,128}$')
 PATH_RE = re.compile(r'^/[^\x00\n\r]{0,1023}$')
 K8S_NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.:/-]{0,127}$')
+K8S_DIAGNOSTICS = ('k8s_events', 'k8s_rollout_status', 'k8s_rollout_history')
+_K8S_LABEL = r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?'
+_K8S_STATUS_COLUMNS = (
+    '--output=custom-columns=NAME:.metadata.name,GENERATION:.metadata.generation,'
+    'OBSERVED:.status.observedGeneration,PAUSED:.spec.paused,DESIRED:.spec.replicas,'
+    'TOTAL:.status.replicas,UPDATED:.status.updatedReplicas,READY:.status.readyReplicas,'
+    'AVAILABLE:.status.availableReplicas,PROGRESSING:.status.conditions[?(@.type=="Progressing")].status,'
+    'PROGRESS_REASON:.status.conditions[?(@.type=="Progressing")].reason'
+)
+
+
+def _k8s_diagnostic_argv(tool, params):
+    keys = {'namespace'} if tool == 'k8s_events' else {'namespace', 'name'}
+    if set(params) != keys:
+        raise Rejected('K8S_DIAGNOSTIC_PARAMS_INVALID')
+    namespace = params['namespace']
+    if not isinstance(namespace, str) or not re.fullmatch(_K8S_LABEL, namespace):
+        raise Rejected('NAMESPACE_INVALID')
+    flags = ['--namespace=' + namespace, '--request-timeout=10s']
+    if tool == 'k8s_events':
+        return ['get', 'events', *flags]
+    name = params['name']
+    if (not isinstance(name, str) or len(name) > 253
+            or not re.fullmatch(_K8S_LABEL + r'(?:\.' + _K8S_LABEL + ')*', name)):
+        raise Rejected('NAME_INVALID')
+    target = 'deployment.apps/' + name
+    if tool == 'k8s_rollout_status':
+        return ['get', target, *flags, _K8S_STATUS_COLUMNS]
+    return ['rollout', 'history', target, *flags]
 
 
 def _norm_path(value):
@@ -109,6 +161,24 @@ def derive_argv(tool, params):
     """
     if not isinstance(params, dict):
         raise Rejected('PARAMS_INVALID')
+    if tool in K8S_DIAGNOSTICS:
+        return _k8s_diagnostic_argv(tool, params)
+    if tool == 'package_version':
+        if (set(params) != {'package'} or not isinstance(params['package'], str)
+                or not re.fullmatch(DPKG_PACKAGE, params['package'])):
+            raise Rejected('DPKG_PACKAGE_INVALID')
+        return ['--show', r'--showformat=${binary:Package}\t${db:Status-Status}\t${Version}\n',
+                '--', params['package']]
+    if tool in SYSTEMD_SERVICE_FIELDS:
+        if (set(params) != {'unit'} or not isinstance(params['unit'], str)
+                or not re.fullmatch(SYSTEMD_SERVICE, params['unit'])):
+            raise Rejected('SYSTEMD_SERVICE_UNIT_INVALID')
+        return ['--no-pager', '--all', '--property=' + SYSTEMD_SERVICE_FIELDS[tool],
+                'show', '--', params['unit']]
+    if tool in HOST_SNAPSHOT_PATHS:
+        if params:
+            raise Rejected('HOST_SNAPSHOT_PARAMS')
+        return ['-c', '65537', '--', HOST_SNAPSHOT_PATHS[tool]]
     if tool == 'read_file':
         return ['--number', '--', _norm_path(params.get('path') or '')]
     if tool == 'list_dir':
@@ -226,7 +296,8 @@ def validate(task):
     # those params produce. This is what makes the two sides agree by
     # construction instead of by convention. A control plane that sends args
     # unrelated to the params the model chose fails here.
-    if task.get('params') is not None:
+    if (tool in HOST_SNAPSHOT_PATHS or tool in SYSTEMD_SERVICE_FIELDS
+            or tool in K8S_DIAGNOSTICS or tool == 'package_version' or task.get('params') is not None):
         derived = derive_argv(tool, task.get('params'))
         if derived is not None and derived != args:
             raise Rejected('ARGV_NOT_DERIVED_FROM_PARAMS')
@@ -236,11 +307,15 @@ def validate(task):
         if not isinstance(arg, str) or not arg or '\x00' in arg or '\n' in arg:
             raise Rejected('ARGV_INVALID')
         low = arg.lower()
-        if arg in SAFE_ARGV_TOKENS:
+        if arg in SAFE_ARGV_TOKENS or (tool == 'k8s_rollout_status' and arg == _K8S_STATUS_COLUMNS):
             continue
         if arg in FORBIDDEN_ARG_TOKENS:
             raise Rejected('ARGV_INVALID')
         if any(low.startswith(prefix) for prefix in FORBIDDEN_ARG_PREFIXES):
+            raise Rejected('ARGV_INVALID')
+    if tool == 'read_file':
+        # Legacy tasks without params must still target exactly one absolute path.
+        if args[:-1] not in (['--number', '--'], ['--']) or not PATH_RE.fullmatch(args[-1]):
             raise Rejected('ARGV_INVALID')
     # Every absolute-path token must resolve to itself. This is the TOCTOU
     # mitigation from §39.4: a symlink swapped between check and exec either
@@ -332,10 +407,18 @@ def execute(task, allowed_users, cancel_event=None, credentials=None, allow_root
                 'stdout': '', 'stderr': '', 'error_code': 'CANCELLED_BEFORE_EXECUTION'}
 
     env = dict(ENV, HOME=account.pw_dir, USER=run_as, LOGNAME=run_as)
+    euid = os.geteuid()
+    if euid not in (0, account.pw_uid):
+        return _failed(claim_id, 'CANNOT_SWITCH_USER')
     identity = {}
-    if os.geteuid() == 0:
+    if euid == 0:
         identity = {'user': account.pw_uid, 'group': account.pw_gid,
                     'extra_groups': os.getgrouplist(run_as, account.pw_gid), 'umask': 0o077}
+    if (task.get('stream_policy') == 'masked-lines-v1' and task.get('tool') == 'read_file'
+            and isinstance(task.get('params'), dict) and 'view' in task['params']):
+        from . import file_view
+        return file_view.execute(task, [program] + argv, env, identity, timeout,
+                                 cancel_event, credentials, redact, _failed)
     try:
         # argv list, no shell: nothing here can be re-parsed as a command.
         proc = subprocess.run([program] + argv, cwd='/', env=env, stdin=subprocess.DEVNULL,

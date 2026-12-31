@@ -118,8 +118,11 @@ def execute(task, allowed_users, cancel_event=None, credentials=None,
                 'stdout': '', 'stderr': '', 'error_code': 'CANCELLED_BEFORE_EXECUTION'}
 
     env = dict(readonly.ENV, HOME=account.pw_dir, USER=run_as, LOGNAME=run_as)
+    euid = os.geteuid()
+    if euid not in (0, account.pw_uid):
+        return _failed(claim_id, 'CANNOT_SWITCH_USER')
     identity = {}
-    if os.geteuid() == 0:
+    if euid == 0:
         identity = {'user': account.pw_uid, 'group': account.pw_gid,
                     'extra_groups': os.getgrouplist(run_as, account.pw_gid),
                     'umask': 0o077}

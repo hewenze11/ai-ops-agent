@@ -52,13 +52,14 @@ def test_executable_prefers_the_console_script(tmp_path, monkeypatch):
     assert service._agent_executable() == str(script)
 
 
-@pytest.mark.skipif(sys.platform != 'linux', reason='reads /etc/passwd structure via pwd')
-def test_build_warns_when_readonly_would_run_as_root(monkeypatch):
-    args = _args(user=['aiops_read', 'aiops_ops'])
-    monkeypatch.setattr(service, '_agent_executable', lambda: '/opt/x/ai-ops-agent')
-    _config, unit, run_as, warnings = service.build(args)
-    # Two accounts means a switching agent, hence root, hence the readonly
-    # channel has no root account to refuse -- the unit is fine and quiet.
+@pytest.mark.skipif(sys.platform != 'linux', reason='uses Linux identity APIs')
+@pytest.mark.parametrize('users', [['aiops_read', 'aiops_ops'], ['root', 'aiops_read']])
+def test_build_does_not_warn_when_nonroot_execution_is_available(monkeypatch, users):
+    import pwd
+    from types import SimpleNamespace
+    uids = {'root': 0, 'aiops_read': 12001, 'aiops_ops': 12002}
+    monkeypatch.setattr(pwd, 'getpwnam', lambda name: SimpleNamespace(pw_uid=uids[name]))
+    _config, unit, run_as, warnings = service.build(_root_args(monkeypatch, users))
     assert run_as == 'root'
     assert 'User=root' in unit
     assert warnings == []
@@ -66,9 +67,7 @@ def test_build_warns_when_readonly_would_run_as_root(monkeypatch):
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='reads /etc/passwd structure via pwd')
 def test_build_flags_a_missing_readonly_account(monkeypatch):
-    args = _args(user=['root'])
-    monkeypatch.setattr(service, '_agent_executable', lambda: '/opt/x/ai-ops-agent')
-    _config, _unit, _run_as, warnings = service.build(args)
+    _config, _unit, _run_as, warnings = service.build(_root_args(monkeypatch, ['root']))
     assert any('allow_root_readonly' in line for line in warnings)
 
 
@@ -87,13 +86,18 @@ def test_unit_keeps_the_agent_out_of_the_oom_killer_queue():
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='reads /etc/passwd structure via pwd')
 def test_no_hardening_leaves_the_unit_without_weights(monkeypatch):
-    args = _args(user=['aiops'])
+    args = _root_args(monkeypatch, ['aiops'])
     args.no_hardening = True
-    monkeypatch.setattr(service, '_agent_executable', lambda: '/opt/x/ai-ops-agent')
     _config, unit, _run_as, _warnings = service.build(args)
     assert 'OOMScoreAdjust' not in unit and 'MemoryMin' not in unit
     # The security hardening is a different concern and stays.
     assert 'NoNewPrivileges=yes' in unit
+
+
+def _root_args(monkeypatch, user):
+    monkeypatch.setattr(os, 'geteuid', lambda: 0)
+    monkeypatch.setattr(service, '_agent_executable', lambda: '/opt/x/ai-ops-agent')
+    return _args(user)
 
 
 def _args(user, allow_root_readonly=False):

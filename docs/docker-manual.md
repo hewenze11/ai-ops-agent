@@ -88,6 +88,8 @@ AI_OPS_AGENT_IMAGE=ai-ops-agent:manual docker compose up -d --build
 
 无入站端口，无模型配置。进入主服务核对该资产心跳/在线状态，才算连通；容器running本身不代表鉴权成功。
 
+单机隔离验收：在已装 Docker Engine 和 Compose v2 的 Linux 上，从同一批源码构建主服务和 Agent 镜像，通过安装脚本在全新目录和独立 Compose 项目启动。控制面健康、控制台 HTML 和 JS 可获取，Agent 配对后使用 `aiops` 执行经人工批准的只读文件检查：挂载文件可读、未挂载的宿主测试文件不可读。重启两个容器后，原任务结果与配置仍在，新任务仍可执行。该验收使用本地构建镜像，不覆盖公共镜像拉取、GitHub Release 回退或首次自动安装 Docker。
+
 在聊天中选该资产与 `aiops`，confirm模式测试 `id; hostname; pwd`，应看到容器环境、UID10001和 `/home/aiops`。可在该目录创建测试文件，再在宿主 `work/` 查看。不把容器文件当宿主系统文件。
 
 ## 4. 文件与权限

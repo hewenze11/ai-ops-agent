@@ -41,6 +41,40 @@ def test_memory_info_takes_no_parameters():
     assert readonly.derive_argv('memory_info', {}) == ['-m']
 
 
+@pytest.mark.parametrize('fields,code', [
+    ({'params': None}, 'PARAMS_INVALID'),
+    ({'params': {'path': '/etc/passwd'}}, 'HOST_SNAPSHOT_PARAMS'),
+    ({'args': ['-c', '65537', '--', '/etc/passwd']}, 'ARGV_NOT_DERIVED_FROM_PARAMS'),
+    ({'args': ['-c', '999999', '--', '/proc/diskstats']}, 'ARGV_NOT_DERIVED_FROM_PARAMS'),
+])
+def test_host_snapshot_refuses_bad_params_or_wire_argv(monkeypatch, fields, code):
+    from types import SimpleNamespace
+    monkeypatch.setattr(readonly.os, 'stat', lambda _: SimpleNamespace(st_mode=0o100755))
+    monkeypatch.setattr(readonly.os, 'access', lambda *_: True)
+    payload = {'tool': 'disk_io_counters', 'program': '/usr/bin/head', 'params': {},
+               'args': ['-c', '65537', '--', '/proc/diskstats'], **fields}
+    with pytest.raises(readonly.Rejected, match=code):
+        readonly.validate(payload)
+
+
+@pytest.mark.parametrize('tool', readonly.K8S_DIAGNOSTICS)
+def test_k8s_diagnostics_require_matching_structured_params(monkeypatch, tool):
+    from types import SimpleNamespace
+    monkeypatch.setattr(readonly.os, 'stat', lambda _: SimpleNamespace(st_mode=0o100755))
+    monkeypatch.setattr(readonly.os, 'access', lambda *_: True)
+    params = {'namespace': 'ops'} if tool == 'k8s_events' else {'namespace': 'ops', 'name': 'api'}
+    program = '/usr/bin/kubectl'
+    argv = readonly.derive_argv(tool, params)
+    payload = task(tool=tool, program=program, params=params, args=argv)
+    assert readonly.validate(payload) == (program, argv)
+    with pytest.raises(readonly.Rejected, match='PARAMS_INVALID'):
+        readonly.validate({**payload, 'params': None})
+    for bad_argv in (['rollout', 'restart', 'deployment.apps/api'],
+                     [*argv, '--output=yaml'], [*argv, '--all-namespaces']):
+        with pytest.raises(readonly.Rejected, match='ARGV_NOT_DERIVED_FROM_PARAMS'):
+            readonly.validate({**payload, 'args': bad_argv})
+
+
 def test_journal_defaults_to_200_lines():
     assert readonly.derive_argv('journal_logs', {}) == \
         ['--no-pager', '-n', '200', '--output=short-iso']

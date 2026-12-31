@@ -24,7 +24,7 @@ jobs:
       - run: pip install '.[test]' build
       - run: pytest -q
       - name: Verify real cross-user execution in container
-        run: docker build --target test -t ai-ops-agent-test .
+        run: docker build -f Dockerfile.test -t ai-ops-agent-test .
       - run: python -m build
       - uses: actions/upload-artifact@v4
         with:
@@ -59,11 +59,28 @@ jobs:
           context: .
           target: runtime
           push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+      - name: Package the versioned installer and image
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          mkdir -p dist
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9][a-zA-Z0-9._-]*$ ]]
+          sed "s/^RELEASE_TAG=\"\"$/RELEASE_TAG=\"$GITHUB_REF_NAME\"/" deploy/install.sh > dist/install.sh
+          grep -Fx "RELEASE_TAG=\"$GITHUB_REF_NAME\"" dist/install.sh >/dev/null
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME"
+          docker save "$IMAGE" | gzip -6 > dist/ai-ops-agent-image.tar.gz
+          (cd dist && sha256sum install.sh > install.sh.sha256 && sha256sum ai-ops-agent-image.tar.gz > ai-ops-agent-image.tar.gz.sha256)
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: agent-installer
+          path: dist/*
+          if-no-files-found: error
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: image
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -73,11 +90,11 @@ jobs:
         with:
           name: agent-python-3.12
           path: dist
-      - name: Include one-line installer in release
-        run: |
-          cp deploy/install.sh dist/install.sh
-          sha256sum dist/install.sh > dist/install.sh.sha256
-      - name: Attach Python distribution and installer to release
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-installer
+          path: dist
+      - name: Attach Python distribution, installer and image to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}

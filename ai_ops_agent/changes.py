@@ -21,6 +21,7 @@ import difflib
 import hashlib
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -161,6 +162,8 @@ def validate(task):
         if not isinstance(params, dict):
             raise Rejected('ACTION_PARAMS_INVALID')
         argv = build(params)
+        if action == 'file.patch' and 'verification' in params:
+            program = '__verified_patch_v1__'
         # Re-derive independently instead of trusting the wire.
         if step.get('program') != program or step.get('args') != argv:
             raise Rejected('ACTION_EXPANSION_MISMATCH:' + action)
@@ -177,7 +180,7 @@ def validate(task):
             _sha256(params['base_sha256'], 'base_sha256')
         if action == 'file.append':
             _sha256(params.get('base_sha256'), 'base_sha256')
-        if not os.path.isabs(program) and not program.startswith('__builtin'):
+        if not os.path.isabs(program) and not program.startswith('__builtin') and program != '__verified_patch_v1__':
             raise Rejected('ACTION_PROGRAM_NOT_ABSOLUTE')
     # The approval must cover exactly this payload.
     expected = payload_hash(task.get('asset_id'), task.get('run_as'), steps)
@@ -187,7 +190,8 @@ def validate(task):
     return steps
 
 
-def execute(task, allowed_users, cancel_event=None, output_dir=None, credentials=None, controller=None):
+def execute(task, allowed_users, cancel_event=None, output_dir=None, credentials=None, controller=None,
+            scoped_nginx_patches=None, health_checks=None):
     claim_id = task.get('claim_id')
     run_as = task.get('run_as')
     if run_as not in (task.get('execution_users') or []) or run_as not in allowed_users:
@@ -210,6 +214,39 @@ def execute(task, allowed_users, cancel_event=None, output_dir=None, credentials
         steps = validate(task)
     except Rejected as error:
         return _failed(claim_id, 'ACTION_REJECTED:' + error.code)
+    scoped = scoped_nginx_patches or {}
+    # Canonical aliases must not fall through to the ordinary writer.
+    protected = [step for step in steps if step['action'].startswith('file.')
+                 and posixpath.normpath('/' + step['params']['path'].lstrip('/')) in scoped]
+    if any(s['program'] == '__verified_patch_v1__' for s in steps) and not protected:
+        return _failed(claim_id, 'VERIFIED_PATCH_REQUIRES_SCOPE')
+    if protected:
+        step = protected[0]
+        path = step['params']['path']
+        if (len(steps) != 1 or step['action'] != 'file.patch' or scoped.get(path) != run_as
+                or account.pw_uid == 0 or _euid() != 0 or not controller
+                or controller.get('trust') != 'own'):
+            return _failed(claim_id, 'SCOPED_PATCH_NOT_AUTHORIZED')
+        if cancel_event is not None and cancel_event.is_set():
+            return _failed(claim_id, 'SCOPED_PATCH_CANCELLED')
+        if step['program'] == '__verified_patch_v1__':
+            from . import verified_patch
+            return verified_patch.execute(task, output_dir, allowed_users, controller, health_checks, cancel_event)
+        # Never inject credentials or fall back to the ordinary writer here.
+        from . import scoped_patch
+        try:
+            result = scoped_patch.apply(step['params'], preview=task.get('preview') is True,
+                                        cancelled=cancel_event)
+        except Rejected as error:
+            return _failed(claim_id, error.code)
+        except (OSError, UnicodeError):
+            return _failed(claim_id, 'SCOPED_PATCH_IO')
+        if task.get('preview') is True:
+            return {'claim_id': claim_id, 'status': 'succeeded', 'exit_code': 0,
+                    'stdout': '', 'stderr': '', 'previews': [dict(result, step_index=1)]}
+        return {'claim_id': claim_id, 'status': result['status'], 'exit_code': result['exit_code'],
+                'error_code': result['error_code'], 'stdout': result['output'], 'stderr': '',
+                'change_report': [dict(result, step=1, action='file.patch')]}
     # Credential injection (§42.1 item 1): only the parameters this action table
     # declares as sinks get a value, and only if the local store agrees this
     # controller may see it. Everything else stays a literal placeholder, so a
