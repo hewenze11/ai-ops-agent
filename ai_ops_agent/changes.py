@@ -162,10 +162,32 @@ def validate(task):
         if not isinstance(params, dict):
             raise Rejected('ACTION_PARAMS_INVALID')
         argv = build(params)
-        if action == 'file.patch' and 'verification' in params:
-            program = '__verified_patch_v1__'
+        programs = (program,)
+        if 'verification' in params:
+            if action not in ('file.write', 'file.patch', 'file.append', 'service.restart', 'service.reload'):
+                raise Rejected('VERIFIED_CHANGE_ACTION_UNSUPPORTED')
+            verification = params.get('verification')
+            if (not isinstance(verification, dict)
+                    or set(verification) != {'endpoint', 'policy_sha256', 'rollback'}
+                    or not isinstance(verification.get('endpoint'), str)
+                    or not re.fullmatch(r'[a-z][a-z0-9_-]{0,47}', verification['endpoint'])
+                    or verification.get('rollback') not in ('manual', 'restore_base')):
+                raise Rejected('VERIFICATION_INVALID')
+            _sha256(verification.get('policy_sha256'), 'policy_sha256')
+            if action.startswith('service.'):
+                if verification['rollback'] != 'manual':
+                    raise Rejected('VERIFIED_SERVICE_ROLLBACK_MANUAL_ONLY')
+                programs = ('__verified_service_v1__',)
+            else:
+                if action == 'file.write' and params.get('base_sha256') is None:
+                    raise Rejected('VERIFIED_FILE_REQUIRES_EXISTING')
+                # The old scoped Nginx program name is still accepted from an
+                # existing approval; every new verified file change uses the
+                # general name and is routed by the target it names.
+                programs = ('__verified_file_v1__', '__verified_patch_v1__') if action == 'file.patch' \
+                    else ('__verified_file_v1__',)
         # Re-derive independently instead of trusting the wire.
-        if step.get('program') != program or step.get('args') != argv:
+        if step.get('program') not in programs or step.get('args') != argv:
             raise Rejected('ACTION_EXPANSION_MISMATCH:' + action)
         if action == 'file.patch':
             # The argv only names the path; the rest of the instruction lives in
@@ -180,7 +202,8 @@ def validate(task):
             _sha256(params['base_sha256'], 'base_sha256')
         if action == 'file.append':
             _sha256(params.get('base_sha256'), 'base_sha256')
-        if not os.path.isabs(program) and not program.startswith('__builtin') and program != '__verified_patch_v1__':
+        if (not os.path.isabs(program) and not program.startswith('__builtin')
+                and program not in ('__verified_patch_v1__', '__verified_file_v1__', '__verified_service_v1__')):
             raise Rejected('ACTION_PROGRAM_NOT_ABSOLUTE')
     # The approval must cover exactly this payload.
     expected = payload_hash(task.get('asset_id'), task.get('run_as'), steps)
@@ -218,8 +241,6 @@ def execute(task, allowed_users, cancel_event=None, output_dir=None, credentials
     # Canonical aliases must not fall through to the ordinary writer.
     protected = [step for step in steps if step['action'].startswith('file.')
                  and posixpath.normpath('/' + step['params']['path'].lstrip('/')) in scoped]
-    if any(s['program'] == '__verified_patch_v1__' for s in steps) and not protected:
-        return _failed(claim_id, 'VERIFIED_PATCH_REQUIRES_SCOPE')
     if protected:
         step = protected[0]
         path = step['params']['path']
@@ -229,7 +250,7 @@ def execute(task, allowed_users, cancel_event=None, output_dir=None, credentials
             return _failed(claim_id, 'SCOPED_PATCH_NOT_AUTHORIZED')
         if cancel_event is not None and cancel_event.is_set():
             return _failed(claim_id, 'SCOPED_PATCH_CANCELLED')
-        if step['program'] == '__verified_patch_v1__':
+        if step['program'] in ('__verified_patch_v1__', '__verified_file_v1__'):
             from . import verified_patch
             return verified_patch.execute(task, output_dir, allowed_users, controller, health_checks, cancel_event)
         # Never inject credentials or fall back to the ordinary writer here.
@@ -247,6 +268,20 @@ def execute(task, allowed_users, cancel_event=None, output_dir=None, credentials
         return {'claim_id': claim_id, 'status': result['status'], 'exit_code': result['exit_code'],
                 'error_code': result['error_code'], 'stdout': result['output'], 'stderr': '',
                 'change_report': [dict(result, step=1, action='file.patch')]}
+    if any(s['program'] == '__verified_file_v1__' for s in steps):
+        if any(s['program'] != '__verified_file_v1__' for s in steps):
+            return _failed(claim_id, 'VERIFIED_CHANGE_MUST_BE_SINGLE')
+        from . import verified_file
+        return verified_file.execute(task, output_dir, allowed_users, controller, health_checks,
+                                     cancel_event, identity=identity, env=None)
+    if any(s['program'] == '__verified_service_v1__' for s in steps):
+        if len(steps) != 1 or steps[0]['program'] != '__verified_service_v1__':
+            return _failed(claim_id, 'VERIFIED_CHANGE_MUST_BE_SINGLE')
+        from . import verified_service
+        return verified_service.execute(task, output_dir, allowed_users, controller, health_checks,
+                                        cancel_event, identity=identity, env=None)
+    if any(s['program'] == '__verified_patch_v1__' for s in steps):
+        return _failed(claim_id, 'VERIFIED_PATCH_REQUIRES_SCOPE')
     # Credential injection (§42.1 item 1): only the parameters this action table
     # declares as sinks get a value, and only if the local store agrees this
     # controller may see it. Everything else stays a literal placeholder, so a
